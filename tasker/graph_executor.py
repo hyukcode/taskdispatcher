@@ -12,6 +12,10 @@ from pathlib import Path
 
 from . import console
 from .approvals import ApprovalBroker
+from .tool_runtime import ToolRuntime
+from .registered_tools import bind_configured_tools
+from .tool_journal import ToolJournal
+from .artifact_store import ArtifactStore
 from .config import Config
 from .models import CompiledGraph, Event, SubTask, TaskRun, task_run_from_dict, validate_graph
 from .policy_hooks import HookChain
@@ -83,6 +87,8 @@ class GraphExecutor:
         session_id: str = "",
         checkpoint_coordinator: CheckpointCoordinator | None = None,
         memory_manager: MemoryManager | None = None,
+        tool_journal: ToolJournal | None = None,
+        artifact_store: ArtifactStore | None = None,
     ):
         self.cfg = cfg
         self.graph = graph
@@ -136,6 +142,8 @@ class GraphExecutor:
             or default_tool_registry()
         )
 
+        local_adapter = bind_configured_tools(cfg, self.tool_registry)
+
         self.tool_policy = (
             tool_policy
             or ToolPolicy.from_config(
@@ -148,6 +156,24 @@ class GraphExecutor:
                 ),
                 strict_registry=False,
             )
+        )
+
+        has_local_tools = any(
+            spec.execution_mode.value == "tasker_local"
+            for spec in self.tool_registry.specs
+        )
+        self.tool_runtime = (
+            ToolRuntime(
+                session_id=session_id,
+                registry=self.tool_registry,
+                local_adapter=local_adapter,
+                policy=self.tool_policy,
+                journal=tool_journal,
+                artifact_store=artifact_store,
+                artifact_threshold_chars=cfg.artifacts.threshold_chars,
+                artifact_preview_chars=cfg.artifacts.preview_chars,
+            )
+            if tool_journal is not None or has_local_tools else None
         )
 
     @staticmethod
@@ -729,6 +755,7 @@ class GraphExecutor:
                 tool_catalog=self.tool_catalog,
                 hook_chain=self.hook_chain,
                 tool_policy=self.tool_policy,
+                tool_runtime=self.tool_runtime,
             )
 
         except ValueError as exc:

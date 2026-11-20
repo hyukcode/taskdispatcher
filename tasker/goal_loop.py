@@ -24,6 +24,7 @@ from .checkpoint_runtime import (
 from .execution_lease import LeaseHeldError
 from .memory_runtime import MemoryManager
 from .memory_store import MemoryStore
+from .tool_journal import ToolJournal
 from .artifact_store import ArtifactStore
 from .memory_maintenance import MemoryMaintenanceService
 
@@ -662,6 +663,11 @@ class GoalLoop:
             session_id=session.session_id,
             checkpoint_coordinator=checkpoint_coordinator,
             memory_manager=memory_manager,
+            tool_journal=(
+                ToolJournal(self.store.base, session_id=session.session_id)
+                if persist_runs else None
+            ),
+            artifact_store=artifact_store,
         )
         self.current = ex
         try:

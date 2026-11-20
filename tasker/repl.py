@@ -370,7 +370,7 @@ class Repl:
                 if graph is not None and self.session.plan_signature:
                     coordinator = self._checkpoint_coordinator(self.session)
                     coordinator.supersede_tasks(
-                        node.id for node in graph.nodes,
+                        [node.id for node in graph.nodes],
                         reason="manual replan",
                     )
                 self.session.state.clear()

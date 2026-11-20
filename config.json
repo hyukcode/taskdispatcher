@@ -31,6 +31,7 @@
     "workspace_dir": "~/.tasker/workspace"
   },
   "dispatch": {
+    "planning_mode": "single",
     "strategy": "codex-first-review",
     "complex_executor": "codex",
     "implementation_executor": "claude",

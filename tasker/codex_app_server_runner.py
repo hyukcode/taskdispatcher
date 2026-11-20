@@ -28,6 +28,7 @@ from .runner_base import EventSink, RunnerBase
 from .spawn import ProcChannel, resolve_binary, start_process
 from .tool_catalog import ToolCatalog
 from .tool_policy import ToolPolicy
+from .tool_runtime import ToolRuntime
 
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class CodexAppServerRunner(RunnerBase):
         tool_catalog: ToolCatalog | None = None,
         hook_chain: HookChain | None = None,
         tool_policy: ToolPolicy | None = None,
+        tool_runtime: ToolRuntime | None = None,
     ):
         super().__init__(
             cfg,
@@ -95,6 +97,7 @@ class CodexAppServerRunner(RunnerBase):
             tool_catalog=tool_catalog,
             hook_chain=hook_chain,
             tool_policy=tool_policy,
+            tool_runtime=tool_runtime,
         )
         self.channel: ProcChannel | None = None
         self._rpc_id = 0
@@ -197,13 +200,17 @@ class CodexAppServerRunner(RunnerBase):
     #  握手
     # ================================================================
     def _handshake(self, ch: ProcChannel) -> None:
+        tool_params = self._registered_tool_params()
+        initialize_params = {"clientInfo": {"name": "tasker", "version": __version__}}
+        if tool_params:
+            initialize_params["capabilities"] = {"experimentalApi": True}
         # 1) initialize
         rid = self._next_id()
         self._write(
             {
                 "id": rid,
                 "method": "initialize",
-                "params": {"clientInfo": {"name": "tasker", "version": __version__}},
+                "params": initialize_params,
             }
         )
         resp = self._await_response(ch, rid, timeout=15)
@@ -224,6 +231,7 @@ class CodexAppServerRunner(RunnerBase):
                 "method": "thread/start",
                 "params": {
                     "cwd": self.workdir,
+                    **tool_params,
                     # 当前本机 codex-cli 0.147.0 的 thread/start 仍要求旧的
                     # kebab-case 字符串；turn/start 使用新版 sandboxPolicy 对象。
                     "sandbox": c.sandbox,
@@ -757,9 +765,54 @@ class CodexAppServerRunner(RunnerBase):
     # ================================================================
     #  审批处理（self-handled）
     # ================================================================
+    def _registered_tool_params(self) -> dict:
+        from .registered_tools import exposed_tools
+
+        specs = exposed_tools(self)
+        if not specs:
+            return {}
+        tools = [
+            {
+                "type": "function",
+                "name": spec.name,
+                "description": spec.description,
+                "inputSchema": spec.input_schema,
+            }
+            for spec in specs
+        ]
+        return {"dynamicTools": tools}
+
+    def _handle_registered_tool_call(self, msg: dict) -> None:
+        from .registered_tools import execute_registered_tool
+
+        params = msg.get("params") or {}
+        try:
+            result = execute_registered_tool(
+                self, params.get("tool", ""), params.get("arguments")
+            )
+            response = {
+                "success": not result.get("isError", False),
+                "contentItems": [
+                    {"type": "inputText", "text": item["text"]}
+                    for item in result["content"]
+                ],
+            }
+        except Exception as exc:
+            # 协议请求必须收到失败响应，避免模型一直等待。
+            response = {
+                "success": False,
+                "contentItems": [{
+                    "type": "inputText",
+                    "text": f"Tool execution failed: {type(exc).__name__}",
+                }],
+            }
+        self._respond(msg["id"], result=response)
+
     def _handle_server_request(self, msg: dict) -> None:
         method = msg.get("method", "")
-        if method in _APPROVAL_METHODS:
+        if method == "item/tool/call":
+            self._handle_registered_tool_call(msg)
+        elif method in _APPROVAL_METHODS:
             self._handle_approval(msg)
         else:
             self._respond(msg["id"], error={"code": -32601, "message": f"Method not found: {method}"})

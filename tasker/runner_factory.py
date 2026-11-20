@@ -16,6 +16,7 @@ from .sdk_runner import SdkClaudeRunner
 from .policy_hooks import HookChain
 from .tool_catalog import ToolCatalog
 from .tool_policy import ToolPolicy
+from .tool_runtime import ToolRuntime
 
 
 RunnerType = Type[RunnerBase]
@@ -47,6 +48,7 @@ def create_runner(
     tool_catalog: ToolCatalog | None = None,
     hook_chain: HookChain | None = None,
     tool_policy: ToolPolicy | None = None,
+    tool_runtime: ToolRuntime | None = None,
 ) -> RunnerBase:
     """按 executor 创建统一 runner；调用方不需要知道具体协议类。"""
     return runner_type(executor)(
@@ -59,4 +61,5 @@ def create_runner(
         tool_catalog=tool_catalog,
         hook_chain=hook_chain,
         tool_policy=tool_policy,
+        tool_runtime=tool_runtime,
     )

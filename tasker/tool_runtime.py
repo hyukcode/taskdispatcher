@@ -361,6 +361,18 @@ class ToolRuntime:
             decision=decision,
         )
 
+    def record_backend_started(self, prepared: PreparedToolCall) -> None:
+        """Record an observed native call, not an authorization decision.
+
+        The backend may execute without an approval callback. Preserve the
+        policy assessment on the record, but track actual execution separately.
+        """
+        if self.journal is not None:
+            self.journal.transition(
+                prepared.invocation.invocation_id,
+                status=ToolCallStatus.RUNNING,
+            )
+
     def record_approval(
         self,
         prepared: PreparedToolCall,
@@ -533,10 +545,8 @@ class ToolRuntime:
                     ),
 
                     name=(
-                        f"{invocation"
-                        ".canonical_name}-"
-                        f"{invocation"
-                        ".invocation_id}.txt"
+                        f"{invocation.canonical_name}-"
+                        f"{invocation.invocation_id}.txt"
                     ),
 
                     content=(

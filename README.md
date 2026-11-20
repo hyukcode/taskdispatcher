@@ -174,6 +174,8 @@ tasker/
 
 ## 执行器行为说明
 
+普通任务的 Claude/Codex 工具开始、结果事件会同步记录到会话目录的 `tool_calls/`，再进入展示队列；大结果按 artifacts 配置外置。后端结束却未收到结果的调用标记为 `unknown`，重复开始通知不会覆盖已记录结果。这是后端执行事实记录，不会重新执行原生工具，也不保证外部操作幂等；审批仍走原有回调。没有工具开始通知的结果无法关联，reviewer/evaluator 暂不接入该日志。
+
 - **Claude**：由 `claude-agent-sdk` 管理会话、工具调用和权限回调。
 - **Codex**：由 `codex app-server --listen stdio://` 管理 thread/turn、事件流和审批请求。
 - **权限**：两种执行器都通过统一的 `permission_request` / `permission_result` 事件接入审批策略。
@@ -205,3 +207,46 @@ tasker/
 
 
 
+
+## 拆分模式与耗时测试
+
+默认 `dispatch.planning_mode=single`：一次生成任务图，本地校验失败时最多调用模型修正一次。网络请求失败直接沿用原有降级处理。需要三轮拆分、复核、定稿时设为 `react`。模板编排保持原有流程。本地校验检查结构与依赖，不保证需求无遗漏。
+
+运行 `python3 scripts/test_planner_timing.py "你的任务" --repeat 3 --output timing.json` 测量当前模式；`--offline` 仅验证计时流程，不代表模型性能。
+
+## 注册可调用的本地工具
+
+在 `config.json` 的 `tools.entries` 中增加以下配置（未设置 `execution_mode` 的旧条目仍然只提供元数据）：
+
+```json
+{
+  "tools": {
+    "entries": [{
+      "name": "text_length",
+      "description": "统计文本的 Unicode 字符数",
+      "execution_mode": "tasker_local",
+      "handler": "tasker.registered_tools:text_length",
+      "access": "read_only",
+      "side_effect": "none",
+      "idempotency": "safe",
+      "approval": "never",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": false
+      }
+    }]
+  }
+}
+```
+
+然后给 worker 一个明确任务，例如“调用 text_length 统计 `你好abc` 的字符数，报告结果”。预期结果为 `{"length": 5}`。
+
+`handler` 是已安装或可导入的 Python 模块中的同步函数，签名为 `handler(arguments, invocation)`，返回可序列化结果。模块与函数在初始化时解析，缺失实现直接报错。自定义处理函数运行在 TaskDispatcher 进程中，必须是可信代码；它不继承 Claude/Codex 的子进程沙箱，处理函数自行限制文件路径、网络访问及执行时长。异步函数暂不支持。
+
+两种执行器共用 `ToolRuntime` 校验、审批和调用日志：Claude 使用内嵌 MCP 服务（工具名 `mcp__taskdispatcher__text_length`），Codex 使用 App Server 的实验性 `dynamicTools` / `item/tool/call` 协议。Codex 需要支持包含 `type=function` 的动态工具协议；不支持时线程初始化报错，不会悄悄只提供工具描述。权限受工具定义、任务工作区权限及现有配置共同约束；需要审批时使用 `approval.mode`，拒绝或审批超时不会执行处理函数。
+
+当前配置支持本地函数工具。远端 MCP 服务器注册、自动连接及任意命令工具不在本次实现范围。后端原生工具仍由后端执行，不能从此入口重复执行。模型是否选择调用工具取决于任务提示；协议测试验证工具发现、调用、错误回传和日志，不依赖在线模型。
+
+验证：`python -m pytest tests/tools/test_registered_tools.py -q`。

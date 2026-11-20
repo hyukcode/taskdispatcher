@@ -8,6 +8,7 @@ import time
 from concurrent import futures
 
 from .config import Config
+from .tool_runtime import ToolRuntime
 from .formatting import compact_json as _compact
 from .loop_protocol import parse_loop_decision
 from .models import Event, TaskRun
@@ -40,6 +41,7 @@ class SdkClaudeRunner(RunnerBase):
         tool_catalog: ToolCatalog | None = None,
         hook_chain: HookChain | None = None,
         tool_policy: ToolPolicy | None = None,
+        tool_runtime: ToolRuntime | None = None,
     ):
         super().__init__(
             cfg,
@@ -51,6 +53,7 @@ class SdkClaudeRunner(RunnerBase):
             tool_catalog=tool_catalog,
             hook_chain=hook_chain,
             tool_policy=tool_policy,
+            tool_runtime=tool_runtime,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client = None
@@ -135,7 +138,28 @@ class SdkClaudeRunner(RunnerBase):
             kwargs["allowed_tools"] = c.allowed_tools
         if c.disallowed_tools:
             kwargs["disallowed_tools"] = c.disallowed_tools
+        local_tools = self._registered_sdk_tools()
+        if local_tools:
+            kwargs["allowed_tools"] = list(kwargs.get("allowed_tools", [])) + [
+                f"mcp__taskdispatcher__{tool.name}" for tool in local_tools
+            ]
+            kwargs["mcp_servers"] = {"taskdispatcher": sdk.create_sdk_mcp_server(
+                name="taskdispatcher", tools=local_tools,
+            )}
         return sdk.ClaudeAgentOptions(**kwargs)
+
+    def _registered_sdk_tools(self) -> list:
+        """将本地工具包装成 SDK MCP 工具，保留每个工具自己的名称。"""
+        from .registered_tools import exposed_tools, execute_registered_tool
+        local_tools = []
+        for spec in exposed_tools(self):
+            async def handler(arguments, name=spec.name):
+                result = await asyncio.to_thread(execute_registered_tool, self, name, arguments)
+                # SDK 与 MCP wire 格式使用不同的错误字段名。
+                result["is_error"] = result["isError"]
+                return result
+            local_tools.append(sdk.tool(spec.name, spec.description, spec.input_schema)(handler))
+        return local_tools
 
     def _sys_prompt(self) -> str:
         prompt = (
@@ -174,6 +198,10 @@ class SdkClaudeRunner(RunnerBase):
         input_data: dict, 
         context
     ) -> sdk.PermissionResult:
+        # The local bridge performs canonical-name policy checks and approval itself.
+        from .registered_tools import exposed_tools
+        if tool_name in {f"mcp__taskdispatcher__{spec.name}" for spec in exposed_tools(self)}:
+            return sdk.PermissionResultAllow()
         tool_use_id = (context.tool_use_id if context is not None else None) or str(time.time())
         mode = self.cfg.approval.mode
         normalized_input = (

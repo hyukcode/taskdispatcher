@@ -67,6 +67,7 @@ class ApprovalConfig:
 class DispatchConfig:
     """任务分派策略。"""
 
+    planning_mode: str = "single"  # single 或 react（三轮）
     strategy: str = "codex-first-review"
     complex_executor: str = "codex"
     implementation_executor: str = "claude"
@@ -323,6 +324,8 @@ class Config:
         ):
             if value not in {"claude", "codex", "human"}:
                 raise ValueError(f"{name} 不支持: {value}")
+        if self.dispatch.planning_mode not in ("single", "react"):
+            raise ValueError("dispatch.planning_mode 必须为 single 或 react")
         if not isinstance(self.dispatch.failover_enabled, bool):
             raise ValueError("dispatch.failover_enabled 必须是布尔值")
         if (
@@ -528,6 +531,7 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
 
     d = section("dispatch")
     if d is not None:
+        cfg.dispatch.planning_mode = d.get("planning_mode", cfg.dispatch.planning_mode)
         cfg.dispatch.strategy = d.get("strategy", cfg.dispatch.strategy)
         cfg.dispatch.complex_executor = d.get("complex_executor", cfg.dispatch.complex_executor)
         cfg.dispatch.implementation_executor = d.get("implementation_executor", cfg.dispatch.implementation_executor)
@@ -726,6 +730,7 @@ def save_example_config(path: str | Path) -> None:
             "max_state_chars": 2000,
         },
         "dispatch": {
+            "planning_mode": "single",
             "strategy": "codex-first-review",
             "complex_executor": "codex",
             "implementation_executor": "claude",

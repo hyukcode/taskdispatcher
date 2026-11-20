@@ -81,6 +81,8 @@ class RunnerBase(ABC):
             str,
             PreparedToolCall,
         ] = {}
+        self._observed_tool_ids: set[str] = set()
+        self._local_tool_event_ids: set[str] = set()
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -171,7 +173,10 @@ class RunnerBase(ABC):
             try:
                 self._on_transport_end()
             finally:
-                self._close_event_queue()
+                try:
+                    self._mark_unfinished_tools()
+                finally:
+                    self._close_event_queue()
 
     def _on_transport_end(self) -> None:
         if self.run.exit_code not in (None, 0) and self.run.status != "failed":
@@ -416,6 +421,8 @@ class RunnerBase(ABC):
     def _emit(self, event: Event) -> None:
         self._last_event_ts = time.time()
         with self._event_order_lock:
+            # Persist tool facts before the lossy display queue.
+            self._record_tool_event(event)
             with self._event_close_lock:
                 if self._event_queue_closed:
                     return
@@ -448,6 +455,53 @@ class RunnerBase(ABC):
                             self._dropped_events,
                         )
 
+    def _record_tool_event(self, event: Event) -> None:
+        """Observe backend execution; authorization remains in backend callbacks.
+
+        Both transports already normalize tool events. Do not route native tools
+        through ToolRuntime.execute(), which would execute them a second time.
+        """
+        if self.tool_runtime is None or event.kind not in {"tool_use", "tool_result"}:
+            return
+        data = event.data or {}
+        call_id = str(data.get("tool_use_id") or data.get("id") or "")
+        if not call_id:
+            return
+        from .registered_tools import exposed_tools
+        local_names = {spec.name for spec in exposed_tools(self)}
+        wire_names = local_names | {f"mcp__taskdispatcher__{name}" for name in local_names}
+        if event.kind == "tool_use" and str(data.get("tool") or event.text) in wire_names:
+            self._local_tool_event_ids.add(call_id)
+            return
+        if call_id in self._local_tool_event_ids:
+            return
+        if event.kind == "tool_use":
+            if call_id in self._observed_tool_ids:
+                return
+            prepared = self.prepare_tool_call(
+                str(data.get("tool") or event.text),
+                data.get("input") or {},
+                external_call_id=call_id,
+                emit_warnings=False,
+            )
+            self.tool_runtime.record_backend_started(prepared)
+            self._observed_tool_ids.add(call_id)
+        else:
+            self.complete_tool_call(
+                call_id, output=event.text,
+                is_error=bool(data.get("is_error")), metadata=data,
+            )
+
+    def _mark_unfinished_tools(self) -> None:
+        if self.tool_runtime is None:
+            return
+        with self._event_order_lock:
+            for call_id, prepared in list(self._prepared_tool_calls.items()):
+                self.tool_runtime.mark_unknown(
+                    prepared, error="Backend ended without a tool result",
+                )
+                del self._prepared_tool_calls[call_id]
+
     def _finish_failure(self, message: str) -> None:
         if self.run.status == "failed" and self.run.error == message:
             return
@@ -464,6 +518,7 @@ class RunnerBase(ABC):
         input_data: dict,
         *,
         external_call_id: str,
+        emit_warnings: bool = True,
     ) -> PreparedToolCall:
 
         if self.tool_runtime is None:
@@ -515,6 +570,8 @@ class RunnerBase(ABC):
             .decision
             .warnings
         ):
+            if not emit_warnings:
+                continue
 
             self._emit(
                 Event(
@@ -541,7 +598,7 @@ class RunnerBase(ABC):
         if self.tool_runtime is None:
             return None
         prepared = (
-            self._prepared_tool_calls.pop(
+            self._prepared_tool_calls.get(
                 external_call_id,
                 None,
             )
@@ -549,7 +606,7 @@ class RunnerBase(ABC):
         if prepared is None:
             return None
 
-        return (
+        result = (
             self.tool_runtime
             .complete_backend(
                 prepared,
@@ -558,3 +615,5 @@ class RunnerBase(ABC):
                 metadata=metadata,
             )
         )
+        del self._prepared_tool_calls[external_call_id]
+        return result
