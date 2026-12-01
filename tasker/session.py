@@ -89,6 +89,16 @@ class SessionStore:
             raise ValueError(f"非法 session_id: {session_id}")
         return self.base / session_id
 
+    def execution_lease(self, session_id: str, *, on_lost=None) -> ExecutionLease:
+        """为当前会话创建执行租约，确保同一会话只有一个执行者。"""
+        return ExecutionLease(
+            self.dir_for(session_id),
+            session_id=session_id,
+            ttl_seconds=self.cfg.lease_ttl_seconds,
+            heartbeat_seconds=self.cfg.lease_heartbeat_seconds,
+            on_lost=on_lost,
+        )
+
     def workspace(self, session_id: str | None = None) -> Path:
         d = self.cfg.workspace_path
         if session_id:
@@ -224,26 +234,3 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
-
-def execution_lease(
-    self,
-    session_id: str,
-    *,
-    on_lost=None,
-) -> ExecutionLease:
-
-    return ExecutionLease(
-        self.dir_for(
-            session_id
-        ),
-        session_id=session_id,
-        ttl_seconds=(
-            self.cfg
-            .lease_ttl_seconds
-        ),
-        heartbeat_seconds=(
-            self.cfg
-            .lease_heartbeat_seconds
-        ),
-        on_lost=on_lost,
-    )

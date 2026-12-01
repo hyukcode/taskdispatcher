@@ -213,7 +213,7 @@ class GoalLoop:
             return session
 
 
-    def run_goal_locked(self, goal: str, session: Session) -> Session:
+    def _run_goal_locked(self, goal: str, session: Session) -> Session:
         self.session = session
         if not session.goal:
             session.goal = goal
