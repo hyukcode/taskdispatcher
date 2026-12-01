@@ -171,8 +171,18 @@ class ToolCatalog:
         denied = {"claude": getattr(claude, "disallowed_tools", ())}
         descriptors = list(_builtin_descriptors())
         configured = getattr(catalog_cfg, "entries", ()) if catalog_cfg is not None else ()
+        from .registered_tools import configured_tools
+        executable = {spec.name: spec for spec, _ in configured_tools(cfg)}
         for item in configured or ():
-            descriptors.append(ToolDescriptor.from_mapping(item))
+            spec = executable.get(item.get("name"))
+            if spec is None:
+                descriptors.append(ToolDescriptor.from_mapping(item))
+            else:
+                descriptors.append(ToolDescriptor(
+                    name=spec.name, description=spec.description, executors=spec.executors,
+                    access=spec.access.value, workdir_scopes=spec.workdir_scopes,
+                    requires_approval=spec.approval.value == "required", source=spec.source,
+                ))
 
         known = {name.casefold() for descriptor in descriptors for name in descriptor.names}
         for name in allowed["claude"]:

@@ -15,7 +15,18 @@ from .planner import _extract_json, _validate, plan_with_llm, plan_with_single_c
 from .session import SessionStore, graph_signature
 from .template_compiler import compile_template, load_named_template, validate_template_contract
 from .workflow import apply_workflow_barriers
-
+from .checkpoint import CheckpointStore
+from .checkpoint_runtime import (
+    AttemptOutcomeUnknown,
+    CheckpointCoordinator,
+    RecoveryBlocked,
+)
+from .execution_lease import LeaseHeldError
+from .memory_runtime import MemoryManager
+from .memory_store import MemoryStore
+from .tool_journal import ToolJournal
+from .artifact_store import ArtifactStore
+from .memory_maintenance import MemoryMaintenanceService
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +193,27 @@ class GoalLoop:
                 },
             )
 
-    def run_goal(self, goal: str, session: Session) -> Session:
+    def run_goal(
+        self,
+        goal: str,
+        session: Session,
+    ) -> Session:
+        self.session = session
+        try:
+            with self.store.execution_lease(
+                session.session_id,
+                on_lost=self.stop,
+            ):
+                return self._run_goal_locked(
+                    goal,
+                    session,
+                )
+        except LeaseHeldError as exc:
+            console.warn(f"该 session 正在被另一个Tasker 实例执行：{exc}")
+            return session
+
+
+    def run_goal_locked(self, goal: str, session: Session) -> Session:
         self.session = session
         if not session.goal:
             session.goal = goal
@@ -223,7 +254,55 @@ class GoalLoop:
                 )
                 session.status = "running"
                 summary = self._execute(graph, session, resume_runs=resume_runs, persist_runs=True)
-            except Exception as e:  # noqa: BLE001
+            
+            except RecoveryBlocked as exc:
+                session.status = "paused"
+                session.state[
+                    "recovery_required"
+                ] = [
+                    {
+                        "task_id": issue.task_id,
+                        "reason": issue.reason,
+                        "attempt_ids": list(
+                            issue.attempt_ids
+                        ),
+                    }
+                    for issue in exc.issues
+                ]
+
+                self.store.save(
+                    session,
+                    graph,
+                )
+
+                console.warn(str(exc))
+
+                return session
+
+            except AttemptOutcomeUnknown as exc:
+
+                session.status = "paused"
+
+                session.state["recovery_required"] = [
+                    {
+                        "task_id": exc.task_id,
+                        "reason": "RECOVERY_REQUIRED",
+                        "attempt_ids": [
+                            exc.attempt_id
+                        ]
+                    }
+                ]
+
+                self.store.save(
+                    session,
+                    graph,
+                )
+
+                console.warn(str(exc))
+
+                return session
+
+            except Exception as e:
                 logger.exception("任务图执行失败")
                 session.status = "failed"
                 session.state["error"] = str(e)
@@ -450,8 +529,9 @@ class GoalLoop:
         return result
 
     def _load_resume_graph(self, session: Session) -> CompiledGraph | None:
+        
         """对异常退出或中断且计划签名匹配的会话恢复未完成任务。"""
-        if session.status not in {"running", "stopped", "failed"} or not session.plan_signature:
+        if session.status not in {"running", "stopped", "failed", "paused"} or not session.plan_signature:
             return None
         graph = self.store.load_plan(session.session_id)
         if graph is None or graph_signature(graph) != session.plan_signature:
@@ -499,26 +579,124 @@ class GoalLoop:
         resume_runs: dict[str, dict] | None = None,
         persist_runs: bool = True,
     ) -> list[TaskRun]:
+
         """统一执行入口：普通任务图与 evaluator 共用同一 session 工作区。"""
-        workdir = str(self.store.workspace(session.session_id))
+        workspace = self.store.workspace(session.session_id)
+        workdir = str(workspace)
 
         def on_task_complete(run: TaskRun) -> None:
             if not persist_runs:
                 return
             with self._persist_lock:
+                # Session / TaskRun 事实源
                 session.task_runs[run.task.id] = task_run_to_dict(run)
-                self.store.save(session, graph)
+                self.store.save(
+                    session,
+                    graph,
+                )
+                if memory_manager is not None:
+                    try:
+                        memory_manager.record_task_run(run)
+                    except Exception:
+                        logger.exception(
+                            "任务 %s Memory "
+                            "写入失败",
+                            run.task.id,
+                        )
+        
+        checkpoint_coordinator = None
+        memory_store = None
+        memory_manager = None
+        artifact_store = None
+        maintenance = None
+
+        if persist_runs and self.cfg.artifacts.enabled:
+            artifact_store = ArtifactStore(
+                workspace_root=workspace,
+                session_id=session.session_id,
+        )
+
+
+        # reviewer / evaluator 暂时不进入正式恢复机制
+        if persist_runs:
+            checkpoint_store = CheckpointStore(self.store.base)
+            checkpoint_coordinator = CheckpointCoordinator(
+                checkpoint_store,
+                session_id=session.session_id,
+                plan_signature=session.plan_signature,
+            )
+        if persist_runs and self.cfg.memory.enabled:
+            memory_store = MemoryStore(
+                session_base=self.store.base,
+                long_term_base=self.cfg.memory.long_term_path,
+            )
+            memory_manager = MemoryManager(
+                memory_store,
+                session_id=session.session_id,
+                artifact_store=artifact_store,
+                session_limit=self.cfg.memory.session_limit,
+                long_term_limit=self.cfg.memory.long_term_limit,
+                task_result_max_chars=self.cfg.memory.task_result_max_chars,
+                artifact_threshold_chars=self.cfg.artifacts.threshold_chars,
+                artifact_preview_chars=self.cfg.artifacts.preview_chars,
+                context_max_chars=self.cfg.memory.context_max_chars,
+                long_term_enabled=self.cfg.memory.long_term_enabled,
+            )
+            maintenance = MemoryMaintenanceService(
+                memory_store,
+                session_id=session.session_id,
+                artifact_store=artifact_store,
+            )
+
 
         ex = GraphExecutor(
-            self.cfg, graph, self.broker, workdir=workdir, emit=self._emit,
-            goal=session.goal, state=session.state,
+            self.cfg, 
+            graph, 
+            self.broker, 
+            workdir=workdir, 
+            emit=self._emit,
+            goal=session.goal, 
+            state=session.state,
             repository_dir=self.repository_dir,
             resume_runs=resume_runs,
             on_task_complete=on_task_complete,
+            session_id=session.session_id,
+            checkpoint_coordinator=checkpoint_coordinator,
+            memory_manager=memory_manager,
+            tool_journal=(
+                ToolJournal(self.store.base, session_id=session.session_id)
+                if persist_runs else None
+            ),
+            artifact_store=artifact_store,
         )
         self.current = ex
         try:
-            return ex.execute()
+            runs = ex.execute()
+            # 整张图完成后再维护 Memory，不在每个 Task 后做 GC。
+            if maintenance is not None:
+                try:
+                    maintenance.run(
+                        max_task_results=(
+                            self.cfg.memory
+                            .max_task_results
+                        ),
+
+                        max_notes=(
+                            self.cfg.memory
+                            .max_notes
+                        ),
+
+                        artifact_grace_seconds=(
+                            self.cfg.memory
+                            .artifact_gc_grace_seconds
+                        ),
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Memory maintenance 失败"
+                    )
+            return runs
         finally:
             self.current = None
 

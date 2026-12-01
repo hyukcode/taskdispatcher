@@ -67,6 +67,7 @@ class ApprovalConfig:
 class DispatchConfig:
     """任务分派策略。"""
 
+    planning_mode: str = "single"  # single 或 react（三轮）
     strategy: str = "codex-first-review"
     complex_executor: str = "codex"
     implementation_executor: str = "claude"
@@ -150,6 +151,8 @@ class SessionConfig:
 
     dir: str = "~/.tasker/sessions"
     workspace_dir: str = "~/.tasker/workspace"
+    lease_ttl_seconds: float = 30.0
+    lease_heartbeat_seconds: float = 5.0
 
     @property
     def path(self) -> Path:
@@ -159,6 +162,37 @@ class SessionConfig:
     def workspace_path(self) -> Path:
         return Path(self.workspace_dir).expanduser()
 
+@dataclass
+class MemoryConfig:
+    enabled: bool = True
+    session_limit: int = 8
+    long_term_limit: int = 4
+    task_result_max_chars: int = 4000
+    context_max_chars: int = 6000
+    long_term_enabled: bool = False
+    long_term_dir: str = "~/.tasker/memory/long_term"
+    max_task_results: int = 20
+    max_notes: int = 20
+    artifact_gc_grace_seconds: float = 3600.0
+
+    @property
+    def long_term_path(self) -> Path:
+        return Path(self.long_term_dir).expanduser()
+
+
+@dataclass
+class ArtifactConfig:
+    enabled: bool = True
+    threshold_chars: int = 3000
+    preview_chars: int = 800
+
+@dataclass
+class ToolRuntimeConfig:
+    strict_registry: bool = False
+    max_retries: int = 1
+    initial_delay: float = 0.25
+    max_delay: float = 2.0
+    result_max_chars: int = 4000
 
 @dataclass
 class Config:
@@ -178,6 +212,11 @@ class Config:
     session: SessionConfig = field(default_factory=SessionConfig)
     max_parallel: int = 2
     timeout_per_task: float = 900.0
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+    artifacts: ArtifactConfig = field(default_factory=ArtifactConfig)
+    tool_runtime: ToolRuntimeConfig = field(
+        default_factory=ToolRuntimeConfig
+    )
 
     def validate(self) -> "Config":
         """校验配置并在加载边界尽早报告错误。"""
@@ -286,6 +325,8 @@ class Config:
         ):
             if value not in {"claude", "codex", "human"}:
                 raise ValueError(f"{name} 不支持: {value}")
+        if self.dispatch.planning_mode not in ("single", "react"):
+            raise ValueError("dispatch.planning_mode 必须为 single 或 react")
         if not isinstance(self.dispatch.failover_enabled, bool):
             raise ValueError("dispatch.failover_enabled 必须是布尔值")
         if (
@@ -294,6 +335,113 @@ class Config:
             or self.dispatch.max_failover_attempts < 0
         ):
             raise ValueError("dispatch.max_failover_attempts 必须是大于等于 0 的整数")
+        if (
+            self.session.lease_ttl_seconds
+            <= 0
+        ):
+            raise ValueError(
+                "session.lease_ttl_seconds "
+                "必须大于 0"
+            )
+
+        if (
+            self.session.lease_heartbeat_seconds
+            <= 0
+        ):
+            raise ValueError(
+                "session.lease_heartbeat_seconds "
+                "必须大于 0"
+            )
+
+        if (
+            self.session
+            .lease_heartbeat_seconds
+            >= self.session
+            .lease_ttl_seconds
+        ):
+            raise ValueError(
+                "lease heartbeat "
+                "必须小于 lease ttl"
+            )
+        if self.memory.session_limit < 0:
+            raise ValueError(
+                "memory.session_limit 不能小于 0"
+            )
+
+        if self.memory.long_term_limit < 0:
+            raise ValueError(
+                "memory.long_term_limit "
+                "不能小于 0"
+            )
+
+        if (
+            self.memory
+            .task_result_max_chars
+            < 200
+        ):
+            raise ValueError(
+                "memory.task_result_max_chars "
+                "不能小于 200"
+            )
+
+        if self.memory.context_max_chars < 500:
+            raise ValueError(
+                "memory.context_max_chars "
+                "不能小于 500"
+            )
+
+        if self.memory.max_task_results < 0:
+            raise ValueError(
+                "memory.max_task_results "
+                "不能小于 0"
+            )
+
+        if self.memory.max_notes < 0:
+            raise ValueError(
+                "memory.max_notes "
+                "不能小于 0"
+            )
+
+        if (
+            self.memory
+            .artifact_gc_grace_seconds
+            < 0
+        ):
+            raise ValueError(
+                "artifact_gc_grace_seconds "
+                "不能小于 0"
+            )
+
+
+        if self.artifacts.threshold_chars < 500:
+            raise ValueError(
+                "artifacts.threshold_chars "
+                "不能小于 500"
+            )
+
+        if self.artifacts.preview_chars < 100:
+            raise ValueError(
+                "artifacts.preview_chars 不能小于 100"
+            )
+
+        if (
+            self.artifacts.preview_chars
+            >= self.artifacts.threshold_chars
+        ):
+            raise ValueError(
+                "artifacts.preview_chars "
+                "必须小于 threshold_chars"
+            )
+
+        if self.tool_runtime.max_retries < 0:
+            raise ValueError("tool_runtime.max_retries 不能小于 0")
+        if self.tool_runtime.initial_delay < 0:
+            raise ValueError("tool_runtime.initial_delay 不能小于 0")
+        if self.tool_runtime.max_delay < self.tool_runtime.initial_delay:
+            raise ValueError("tool_runtime.max_delay 不能小于 initial_delay")
+        if self.tool_runtime.result_max_chars < 200:
+            raise ValueError("tool_runtime.result_max_chars 不能小于 200")
+
         return self
 
 
@@ -386,6 +534,7 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
 
     d = section("dispatch")
     if d is not None:
+        cfg.dispatch.planning_mode = d.get("planning_mode", cfg.dispatch.planning_mode)
         cfg.dispatch.strategy = d.get("strategy", cfg.dispatch.strategy)
         cfg.dispatch.complex_executor = d.get("complex_executor", cfg.dispatch.complex_executor)
         cfg.dispatch.implementation_executor = d.get("implementation_executor", cfg.dispatch.implementation_executor)
@@ -425,6 +574,98 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
     if d is not None:
         cfg.session.dir = d.get("dir", cfg.session.dir)
         cfg.session.workspace_dir = d.get("workspace_dir", cfg.session.workspace_dir)
+        cfg.session.lease_ttl_seconds = float(
+            d.get(
+                "lease_ttl_seconds",
+                cfg.session.lease_ttl_seconds,
+            )
+        )
+        cfg.session.lease_heartbeat_seconds = float(
+            d.get(
+                "lease_heartbeat_seconds",
+                cfg.session.lease_heartbeat_seconds,
+            )
+        )
+
+    d = section("memory")
+    if d is not None:
+        cfg.memory.enabled = as_bool(
+            d.get("enabled", cfg.memory.enabled),
+            "memory.enabled",
+        )
+        cfg.memory.session_limit = int(
+            d.get("session_limit", cfg.memory.session_limit)
+        )
+        cfg.memory.long_term_limit = int(
+            d.get("long_term_limit", cfg.memory.long_term_limit)
+        )
+        cfg.memory.task_result_max_chars = int(
+            d.get("task_result_max_chars", cfg.memory.task_result_max_chars)
+        )
+        cfg.memory.context_max_chars = int(
+            d.get("context_max_chars", cfg.memory.context_max_chars)
+        )
+        cfg.memory.long_term_enabled = as_bool(
+            d.get(
+                "long_term_enabled",
+                cfg.memory
+                .long_term_enabled,
+            ),
+            "memory.long_term_enabled",
+        )
+        cfg.memory.long_term_dir = str(
+            d.get(
+                "long_term_dir",
+                cfg.memory.long_term_dir,
+            )
+        )
+        cfg.memory.max_task_results = int(
+            d.get(
+                "max_task_results",
+                cfg.memory.max_task_results,
+            )
+        )
+        cfg.memory.max_notes = int(
+            d.get(
+                "max_notes",
+                cfg.memory.max_notes,
+            )
+        )
+        cfg.memory.artifact_gc_grace_seconds = float(
+            d.get(
+                "artifact_gc_grace_seconds",
+                cfg.memory
+                .artifact_gc_grace_seconds,
+            )
+        )
+
+    d = section("artifacts")
+
+    if d is not None:
+
+        cfg.artifacts.enabled = as_bool(
+            d.get(
+                "enabled",
+                cfg.artifacts.enabled,
+            ),
+            "artifacts.enabled",
+        )
+
+        cfg.artifacts.threshold_chars = int(
+            d.get(
+                "threshold_chars",
+                cfg.artifacts
+                .threshold_chars,
+            )
+        )
+
+        cfg.artifacts.preview_chars = int(
+            d.get(
+                "preview_chars",
+                cfg.artifacts
+                .preview_chars,
+            )
+        )
 
     cfg.max_parallel = int(data.get("max_parallel", cfg.max_parallel))
     cfg.timeout_per_task = float(data.get("timeout_per_task", cfg.timeout_per_task))
@@ -493,6 +734,7 @@ def save_example_config(path: str | Path) -> None:
             "max_state_chars": 2000,
         },
         "dispatch": {
+            "planning_mode": "single",
             "strategy": "codex-first-review",
             "complex_executor": "codex",
             "implementation_executor": "claude",

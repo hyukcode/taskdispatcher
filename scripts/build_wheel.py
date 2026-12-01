@@ -4,7 +4,7 @@
 为什么需要它：目标机可能没网，且有些机器没装 wheel 包，导致 pip 无法离线构建。
 本脚本直接产出一个标准 wheel 文件：
     dist/multicc-<version>-py3-none-any.whl
-在任意 Python 3.9+ 机器上执行
+在任意 Python 3.10+ 机器上执行
     pip install multicc-<version>-py3-none-any.whl
 即可装出 `tasker` 命令（wheel 安装不触发构建、不需要网络）。
 
@@ -58,7 +58,11 @@ DIST_INFO = f"{NAME}-{VERSION}.dist-info"
 def _metadata() -> str:
     # 有意不发 description / long_description，让 PyPI 页面不显示工具内容
     lines = ["Metadata-Version: 2.1", f"Name: {NAME}", f"Version: {VERSION}"]
-    lines.append("Requires-Python: >=3.9")
+    project_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    python_requirement = re.search(r'^requires-python\s*=\s*"([^"]+)"', project_text, re.M)
+    if python_requirement is None:
+        raise RuntimeError("pyproject.toml 中缺少 requires-python")
+    lines.append(f"Requires-Python: {python_requirement.group(1)}")
     lines.append("License: MIT")
     # 与项目配置保持一致，避免新增功能的依赖漏进离线 wheel。
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

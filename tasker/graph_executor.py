@@ -12,6 +12,10 @@ from pathlib import Path
 
 from . import console
 from .approvals import ApprovalBroker
+from .tool_runtime import ToolRuntime
+from .registered_tools import bind_configured_tools
+from .tool_journal import ToolJournal
+from .artifact_store import ArtifactStore
 from .config import Config
 from .memory import summarize_output
 from .models import CompiledGraph, Event, SubTask, TaskRun, task_run_from_dict, validate_graph
@@ -20,6 +24,17 @@ from .runner_base import RunnerBase
 from .runner_factory import create_runner
 from .tool_catalog import ToolCatalog
 from .workflow import stage_for_task
+from .domain.execution import TaskExecution
+from .domain.state_machine import TaskStatus
+
+from .checkpoint_runtime import (
+    AttemptOutcomeUnknown,
+    CheckpointCoordinator,
+)
+from .memory_runtime import MemoryManager
+
+from .tool_policy import ToolPolicy
+from .tool_registry import ToolRegistry, default_tool_registry
 
 
 logger = logging.getLogger(__name__)
@@ -68,6 +83,13 @@ class GraphExecutor:
         on_task_complete=None,
         tool_catalog: ToolCatalog | None = None,
         hook_chain: HookChain | None = None,
+        tool_registry: ToolRegistry | None = None,
+        tool_policy: ToolPolicy | None = None,
+        session_id: str = "",
+        checkpoint_coordinator: CheckpointCoordinator | None = None,
+        memory_manager: MemoryManager | None = None,
+        tool_journal: ToolJournal | None = None,
+        artifact_store: ArtifactStore | None = None,
     ):
         self.cfg = cfg
         self.graph = graph
@@ -76,10 +98,13 @@ class GraphExecutor:
         self.emit = emit or self._default_emit
         self.goal = goal
         self.state = state if state is not None else {}
+        self._is_resuming = resume_runs is not None
         self.resume_runs = resume_runs or {}
         self.on_task_complete = on_task_complete
         self.tool_catalog = tool_catalog or ToolCatalog.from_config(cfg)
         self.hook_chain = hook_chain or HookChain.from_config(cfg)
+        self.session_id = session_id
+        self.checkpoints = checkpoint_coordinator
         validate_graph(graph)
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.repository_dir = Path(repository_dir).expanduser().resolve() if repository_dir else None
@@ -95,6 +120,62 @@ class GraphExecutor:
         self._quit = threading.Event()
         self._active: dict[str, RunnerBase] = {}
         self._active_lock = threading.Lock()
+        self.execution_history: dict[
+            str, list[TaskExecution]
+        ] = {}
+        self.memory = memory_manager
+        self.tool_catalog = (
+            tool_catalog
+            or ToolCatalog.from_config(
+                cfg
+            )
+        )
+
+        self.hook_chain = (
+            hook_chain
+            or HookChain.from_config(
+                cfg
+            )
+        )
+
+        self.tool_registry = (
+            tool_registry
+            or default_tool_registry()
+        )
+
+        local_adapter = bind_configured_tools(cfg, self.tool_registry)
+
+        self.tool_policy = (
+            tool_policy
+            or ToolPolicy.from_config(
+                cfg,
+                registry=(
+                    self.tool_registry
+                ),
+                hook_chain=(
+                    self.hook_chain
+                ),
+                strict_registry=False,
+            )
+        )
+
+        has_local_tools = any(
+            spec.execution_mode.value == "tasker_local"
+            for spec in self.tool_registry.specs
+        )
+        self.tool_runtime = (
+            ToolRuntime(
+                session_id=session_id,
+                registry=self.tool_registry,
+                local_adapter=local_adapter,
+                policy=self.tool_policy,
+                journal=tool_journal,
+                artifact_store=artifact_store,
+                artifact_threshold_chars=cfg.artifacts.threshold_chars,
+                artifact_preview_chars=cfg.artifacts.preview_chars,
+            )
+            if tool_journal is not None or has_local_tools else None
+        )
 
     @staticmethod
     def _default_emit(run: TaskRun | None, event: Event) -> None:
@@ -106,12 +187,28 @@ class GraphExecutor:
     def execute(self) -> list[TaskRun]:
         if not self.graph.nodes:
             return []
+
+        # 在任何Runner启动前，检查整张图
+        if self.checkpoints is not None:
+            self.checkpoints.preflight(
+                (
+                    node.id
+                    for node
+                    in self.graph.nodes
+                ),
+                self.resume_runs,
+                is_resuming=self._is_resuming,
+            )
+
         try:
             self._execute_dag()
+
         finally:
             self._quit.set()
+
             if self._active:
                 self.stop()
+
         return [self.runs[node.id] for node in self.graph.nodes if node.id in self.runs]
 
     def stop(self) -> None:
@@ -360,6 +457,19 @@ class GraphExecutor:
         return min(maximum, initial * (2 ** exponent))
 
     def _run_code_node_with_failover(self, node: SubTask, extra_context: str = "") -> TaskRun:
+
+        execution = TaskExecution(
+            session_id = self.session_id,
+            task=node,
+        )
+
+        execution.mark_ready()
+
+        with self._runs_lock:
+            self.execution_history.setdefault(
+                node.id, []
+            ).append(execution)
+
         executors = self._failover_executors(node.executor)
         attempts: list[dict] = []
         final_run: TaskRun | None = None
@@ -397,12 +507,74 @@ class GraphExecutor:
                         )
                     context = f"{context}\n\n{transition_context}" if context else transition_context
 
+
+                if execution.status in {
+                    TaskStatus.FAILED,
+                    TaskStatus.PAUSED,
+                }:
+                    execution.mark_ready()
+
+                attempt = execution.start_attempt(
+                    executor=executor,
+                    attempt_id=attempt_id,
+                )
+
                 with self._runs_lock:
-                    self._attempt_context[node.id] = (attempt_id, parent_attempt_id)
-                final_run = self._run_code_node(attempt_node, context)
-                with self._runs_lock:
-                    self._attempt_context.pop(node.id, None)
-                failure_class = self._classify_failure(final_run, stopped=self._quit.is_set())
+                    self._attempt_context[node.id] = (
+                        attempt.id,
+                        attempt.parent_attempt_id,
+                    )
+
+                try:
+                    if self.checkpoints is None:
+                        final_run = self._run_code_node(
+                            attempt_node,
+                            context,
+                        )
+                    else:
+                        final_run = self.checkpoints.run_attempt(
+                            task_id=node.id,
+                            execution_id=execution.execution_id,
+                            attempt_id=attempt.id,
+                            executor=executor,
+                            invoke=lambda: self._run_code_node(
+                                attempt_node,
+                                context,
+                            )
+                        )
+                except AttemptOutcomeUnknown as exc:
+                    execution.pause_attempt(
+                        error=str(exc),
+                    )
+                    raise
+                except Exception as exc:
+                    if  execution.status == TaskStatus.RUNNING:
+                        execution.finish_attempt(
+                            success=False,
+                            error=str(exc),
+                            failure_class="orchestrator_error"
+                        ),
+                    raise
+
+                finally:
+                    with self._runs_lock:
+                        self._attempt_context.pop(node.id, None)
+
+                failure_class = self._classify_failure(
+                    final_run,
+                    stopped=self._quit.is_set(),
+                )
+
+                execution.finish_attempt(
+                    success=final_run.status == "success",
+                    output=final_run.output,
+                    error=final_run.error,
+                    exit_code=final_run.exit_code,
+                    failure_class=failure_class,
+                    cost_usd=final_run.cost_usd,
+                )
+
+
                 retryable = failure_class in _SAME_EXECUTOR_RETRY_FAILURES
                 final_run.attempt_id = attempt_id
                 final_run.parent_attempt_id = parent_attempt_id
@@ -412,7 +584,8 @@ class GraphExecutor:
                 retry_cfg = getattr(self.cfg, "retry", None)
                 max_retries = max(0, int(getattr(retry_cfg, "max_retries", 1)))
                 can_retry_same = (
-                    final_run.status == "failed"
+                    self.checkpoints is None
+                    and final_run.status == "failed"
                     and retryable
                     and retry_no < max_retries
                     and not self._quit.is_set()
@@ -422,7 +595,7 @@ class GraphExecutor:
                     transition = "retry"
                 elif final_run.status == "success":
                     transition = "success"
-                elif self._can_failover(final_run, failure_class) and executor_index + 1 < len(executors):
+                elif self.checkpoints is None and self._can_failover(final_run, failure_class) and executor_index + 1 < len(executors):
                     transition = "failover"
                 else:
                     transition = "final"
@@ -531,10 +704,15 @@ class GraphExecutor:
             summarize_output(run, self.cfg)
         if self.on_task_complete is None:
             return
+
         try:
             self.on_task_complete(run)
+
         except Exception:
             logger.exception("任务 %s 完成回调失败", run.task.id)
+            # checkpoint模式下 session 持久化失败 必须中断整个执行链
+            if self.checkpoints is not None:
+                raise
 
     def _blocked_predecessors(self, node_id: str) -> list[str]:
         blocked: list[str] = []
@@ -554,7 +732,9 @@ class GraphExecutor:
         self._emit(run, Event(kind="error", source="orchestrator", text=reason, data={"skipped": True}))
 
     def _run_code_node(self, node: SubTask, extra_context: str = "") -> TaskRun:
+
         workdir = str(self._workdir_for(node))
+
         with self._runs_lock:
             attempt_id, parent_attempt_id = self._attempt_context.pop(node.id, ("", ""))
             run = TaskRun(
@@ -576,7 +756,10 @@ class GraphExecutor:
                 broker=self.broker,
                 tool_catalog=self.tool_catalog,
                 hook_chain=self.hook_chain,
+                tool_policy=self.tool_policy,
+                tool_runtime=self.tool_runtime,
             )
+
         except ValueError as exc:
             run.status = "failed"
             run.error = str(exc)
@@ -625,7 +808,7 @@ class GraphExecutor:
             run.ended_at = time.time()
             with self._active_lock:
                 self._active.pop(node.id, None)
-            self._record_run(run)
+            # self._record_run(run)
             if run.status == "success":
                 console.status_line("✓", f"{node.id} [{node.executor}] 完成（{run.duration:.1f}s, ${run.cost_usd:.4f}）", "green")
             else:
@@ -696,20 +879,50 @@ class GraphExecutor:
             parts.append(loop_prompt)
         if node.acceptance:
             parts.append(f"完成标准: {node.acceptance}")
-        deps = [d for d in self._predecessors(node.id) if d in self.runs and self.runs[d].output]
-        if deps:
-            dependency_outputs = [
-                f"[{d}] " + (self.runs[d].output_summary or self.runs[d].output)[:max_dependency]
-                for d in deps
-            ]
-            parts.append("\n依赖任务输出（作为上下文）：\n" + "\n---\n".join(dependency_outputs)[:max_dependency])
-        dep_ids = [d for d in deps if self.runs[d].status == "success"]
-        if dep_ids:
-            parts.append(
-                "\n注意：前置任务 (" + ", ".join(dep_ids) + ") 的文件产物已落在当前工作目录中，请直接读取使用。"
+        dependency_runs = []
+        for dependency_id in self._predecessors(node.id):
+            run = self.runs.get(dependency_id)
+            if run is not None:
+                dependency_runs.append(run)
+        if self.memory is not None:
+            working_memory = self.memory.build_working_memory(
+                node=node,
+                dependency_runs=dependency_runs,
+                session_state=self.state,
             )
-        if self.state:
-            parts.append("\n累计状态：" + json.dumps(self.state, ensure_ascii=False)[:max_state])
+            if working_memory:
+                parts.append(
+                    "当前任务 Working Memory：\n"
+                    + working_memory
+                )
+        else:
+            # 兼容旧模式。
+            deps = [
+                run
+                for run
+                in dependency_runs
+                if run.output
+            ]
+            if deps:
+                parts.append(
+                    "\n依赖任务输出：\n"
+                    + "\n---\n".join(
+                        (run.output_summary or run.output)[
+                            :max_dependency
+                        ]
+                        for run in deps
+                    )
+                )
+
+            if self.state:
+                parts.append(
+                    "\n累计状态："
+                    + json.dumps(
+                        self.state,
+                        ensure_ascii=False,
+                    )[:max_state]
+                )
+
         if extra_context:
             parts.append(extra_context[:max_context])
         prompt = "\n\n".join(parts)

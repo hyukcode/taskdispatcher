@@ -20,6 +20,9 @@ from .config import Config
 from .models import Event, TaskLoop, TaskRun
 from .policy_hooks import HookChain, HookContext, HookOutcome
 from .tool_catalog import ToolCatalog, ToolDecision
+from .tool_policy import ToolPolicy, ToolPolicyContext, ToolPolicyDecision
+from .tool_registry import default_tool_registry
+from .tool_runtime import PreparedToolCall, ToolRuntime
 
 
 EventSink = Callable[[Optional[TaskRun], Event], None]
@@ -57,6 +60,8 @@ class RunnerBase(ABC):
         broker: ApprovalBroker | None = None,
         tool_catalog: ToolCatalog | None = None,
         hook_chain: HookChain | None = None,
+        tool_policy: ToolPolicy | None = None,
+        tool_runtime: ToolRuntime | None = None,
     ):
         self.cfg = cfg
         self.run = run
@@ -67,6 +72,19 @@ class RunnerBase(ABC):
         self.broker = broker or ApprovalBroker(cfg.approval)
         self.tool_catalog = tool_catalog
         self.hook_chain = hook_chain or HookChain()
+        self.tool_policy = tool_policy or ToolPolicy.from_config(
+            cfg,
+            registry=default_tool_registry(),
+            hook_chain=self.hook_chain,
+            strict_registry=False,
+        )
+        self.tool_runtime=tool_runtime
+        self._prepared_tool_calls: dict[
+            str,
+            PreparedToolCall,
+        ] = {}
+        self._observed_tool_ids: set[str] = set()
+        self._local_tool_event_ids: set[str] = set()
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -157,7 +175,10 @@ class RunnerBase(ABC):
             try:
                 self._on_transport_end()
             finally:
-                self._close_event_queue()
+                try:
+                    self._mark_unfinished_tools()
+                finally:
+                    self._close_event_queue()
 
     def _on_transport_end(self) -> None:
         if self.run.exit_code not in (None, 0) and self.run.status != "failed":
@@ -282,6 +303,78 @@ class RunnerBase(ABC):
     def approval_respond(self, req_id: str, allowed: bool) -> bool:
         return self.broker.resolve(req_id, allowed=allowed)
 
+    def authorize_tool(
+        self,
+        tool_name: str,
+        input_data: dict,
+    ) -> ToolPolicyDecision:
+
+        decision = (
+            self.tool_policy.authorize(
+                ToolPolicyContext(
+                    executor=(
+                        self.source
+                    ),
+                    task_id=(
+                        self.run.task.id
+                    ),
+                    attempt_id=(
+                        self.run.attempt_id
+                    ),
+                    tool_name=(
+                        str(
+                            tool_name
+                            or ""
+                        )
+                    ),
+                    input_data=(
+                        input_data
+                        if isinstance(
+                            input_data,
+                            dict,
+                        )
+                        else {}
+                    ),
+                    workspace_access=(
+                        self.run.task.workspace_access
+                    ),
+                    workdir_scope=(
+                        self.run.task.workdir_scope
+                    ),
+                    workdir=(
+                        self.workdir
+                    ),
+                )
+            )
+        )
+
+        # ToolPolicy 内 Hook 产生的 warning 在 Runner 事件层统一输出。
+        for warning in (
+            decision.warnings
+        ):
+            self._emit(
+                Event(
+                    kind="system",
+                    source="orchestrator",
+                    text=warning,
+                    data={
+                        "tool_policy": True,
+                        "tool": (
+                            decision
+                            .canonical_name
+                            or tool_name
+                        ),
+                        "action": (
+                            decision
+                            .action.value
+                        ),
+                    },
+                )
+            )
+
+        return decision
+        
+
     def tool_decision(self, tool_name: str) -> ToolDecision | None:
         """校验已知工具；未知工具交给后端自身的动态工具策略处理。"""
         if self.tool_catalog is None:
@@ -330,6 +423,8 @@ class RunnerBase(ABC):
     def _emit(self, event: Event) -> None:
         self._last_event_ts = time.time()
         with self._event_order_lock:
+            # Persist tool facts before the lossy display queue.
+            self._record_tool_event(event)
             with self._event_close_lock:
                 if self._event_queue_closed:
                     return
@@ -362,6 +457,53 @@ class RunnerBase(ABC):
                             self._dropped_events,
                         )
 
+    def _record_tool_event(self, event: Event) -> None:
+        """Observe backend execution; authorization remains in backend callbacks.
+
+        Both transports already normalize tool events. Do not route native tools
+        through ToolRuntime.execute(), which would execute them a second time.
+        """
+        if self.tool_runtime is None or event.kind not in {"tool_use", "tool_result"}:
+            return
+        data = event.data or {}
+        call_id = str(data.get("tool_use_id") or data.get("id") or "")
+        if not call_id:
+            return
+        from .registered_tools import exposed_tools
+        local_names = {spec.name for spec in exposed_tools(self)}
+        wire_names = local_names | {f"mcp__taskdispatcher__{name}" for name in local_names}
+        if event.kind == "tool_use" and str(data.get("tool") or event.text) in wire_names:
+            self._local_tool_event_ids.add(call_id)
+            return
+        if call_id in self._local_tool_event_ids:
+            return
+        if event.kind == "tool_use":
+            if call_id in self._observed_tool_ids:
+                return
+            prepared = self.prepare_tool_call(
+                str(data.get("tool") or event.text),
+                data.get("input") or {},
+                external_call_id=call_id,
+                emit_warnings=False,
+            )
+            self.tool_runtime.record_backend_started(prepared)
+            self._observed_tool_ids.add(call_id)
+        else:
+            self.complete_tool_call(
+                call_id, output=event.text,
+                is_error=bool(data.get("is_error")), metadata=data,
+            )
+
+    def _mark_unfinished_tools(self) -> None:
+        if self.tool_runtime is None:
+            return
+        with self._event_order_lock:
+            for call_id, prepared in list(self._prepared_tool_calls.items()):
+                self.tool_runtime.mark_unknown(
+                    prepared, error="Backend ended without a tool result",
+                )
+                del self._prepared_tool_calls[call_id]
+
     def _finish_failure(self, message: str) -> None:
         if self.run.status == "failed" and self.run.error == message:
             return
@@ -371,3 +513,109 @@ class RunnerBase(ABC):
         self.run.output = message
         self._result_ts = time.time()
         self._emit(Event(kind="error", source=self.source, text=message))
+
+    def prepare_tool_call(
+        self,
+        tool_name: str,
+        input_data: dict,
+        *,
+        external_call_id: str,
+        emit_warnings: bool = True,
+    ) -> PreparedToolCall:
+
+        if self.tool_runtime is None:
+            raise RuntimeError(
+                "ToolRuntime not configured"
+            )
+
+        prepared = (
+            self.tool_runtime.prepare(
+                ToolPolicyContext(
+                    executor=self.source,
+                    task_id=(
+                        self.run.task.id
+                    ),
+                    attempt_id=(
+                        self.run.attempt_id
+                    ),
+                    tool_name=tool_name,
+                    input_data=(
+                        input_data
+                        if isinstance(
+                            input_data,
+                            dict,
+                        )
+                        else {}
+                    ),
+                    workspace_access=(
+                        self.run.task
+                        .workspace_access
+                    ),
+                    workdir_scope=(
+                        self.run.task
+                        .workdir_scope
+                    ),
+                    workdir=self.workdir,
+                ),
+                external_call_id=(
+                    external_call_id
+                ),
+            )
+        )
+
+        self._prepared_tool_calls[
+            external_call_id
+        ] = prepared
+
+        for warning in (
+            prepared
+            .decision
+            .warnings
+        ):
+            if not emit_warnings:
+                continue
+
+            self._emit(
+                Event(
+                    kind="system",
+                    source="orchestrator",
+                    text=warning,
+                    data={
+                        "tool_policy": True,
+                    },
+                )
+            )
+
+        return prepared
+
+    def complete_tool_call(
+        self,
+        external_call_id: str,
+        *,
+        output,
+        is_error: bool,
+        metadata: dict | None = None,
+    ):
+
+        if self.tool_runtime is None:
+            return None
+        prepared = (
+            self._prepared_tool_calls.get(
+                external_call_id,
+                None,
+            )
+        )
+        if prepared is None:
+            return None
+
+        result = (
+            self.tool_runtime
+            .complete_backend(
+                prepared,
+                output=output,
+                is_error=is_error,
+                metadata=metadata,
+            )
+        )
+        del self._prepared_tool_calls[external_call_id]
+        return result

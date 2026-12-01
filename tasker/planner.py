@@ -240,6 +240,34 @@ def _react_step(cfg: Config, system: str, instruction: str, phase: str) -> tuple
     return data, raw
 
 
+def plan_with_single_pass(prompt: str, cfg: Config, emit) -> Plan:
+    """单轮生成，结构校验失败时最多修正一次；请求失败直接交给调用方处理。"""
+    system = (
+        "你是任务规划器，只规划、不执行。一次返回最终完整任务图，严格输出 JSON。\n"
+        + REACT_SYSTEM_PROMPT[REACT_SYSTEM_PROMPT.index("最终 tasks 必须"):]
+        + "\n\n" + _dispatch_profile_text(cfg)
+    )
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": f"总体目标：\n{prompt}"}]
+    for attempt in range(2):
+        emit(Event(kind="interaction", source="planner",
+                   text="单轮拆分：生成任务图" if attempt == 0 else "单轮拆分：修正校验错误"))
+        raw = chat(cfg.llm, messages, temperature=0.0)
+        try:
+            data = _extract_json(raw)
+            if not isinstance(data, dict):
+                raise LLMError("拆分结果必须是 JSON 对象")
+            return _plan_from_llm_data(prompt, cfg, data, raw)
+        except (LLMError, ValueError, TypeError, KeyError) as exc:
+            if attempt:
+                raise LLMError(f"任务图修正后仍未通过校验: {exc}") from exc
+            messages.extend([
+                {"role": "assistant", "content": raw[:24000]},
+                {"role": "user", "content": f"本地校验失败：{exc}。请修正并返回完整任务图 JSON。"},
+            ])
+    raise AssertionError("unreachable")
+
+
 def plan_with_react(prompt: str, cfg: Config, emit) -> Plan:
     """无模板时用多轮结构化 ReAct 规划，避免一次性生成未经复核的任务图。"""
     system = REACT_SYSTEM_PROMPT + "\n\n" + _dispatch_profile_text(cfg)
@@ -328,7 +356,9 @@ def plan_with_llm(prompt: str, cfg: Config, emit, template: dict | None = None) 
             raise LLMError(f"模板编排 LLM 不可用: {e}") from e
 
     if not template or not template.get("suggested_tasks"):
-        return plan_with_react(prompt, cfg, emit)
+        if cfg.dispatch.planning_mode == "react":
+            return plan_with_react(prompt, cfg, emit)
+        return plan_with_single_pass(prompt, cfg, emit)
 
 
 def _auto_match_template(prompt: str) -> dict | None:

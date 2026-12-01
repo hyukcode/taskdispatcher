@@ -7,7 +7,5 @@ reports/
 dist/
 *.egg-info/
 .venv-test/
-tests/*
-!tests/test_memory.py
-!tests/test_tui.py
-!tests/test_rich_tui.py
+.venv/
+.pytest_cache/
