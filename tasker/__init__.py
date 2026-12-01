@@ -27,4 +27,9 @@ except ImportError:
                     __version__ = _value[1:_end]
                     break
     except (OSError, UnicodeError, ImportError):
-        pass
+        # 标准构建的 wheel 不带 pyproject.toml，从安装元数据读取版本。
+        from importlib.metadata import PackageNotFoundError, version
+        try:
+            __version__ = version("multicc")
+        except PackageNotFoundError:
+            pass

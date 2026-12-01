@@ -19,6 +19,7 @@ import logging
 import time
 
 from . import __version__
+from .attachments import UserInput, as_input
 from .config import Config
 from .formatting import compact_json as _compact
 from .loop_protocol import parse_loop_decision
@@ -251,7 +252,7 @@ class CodexAppServerRunner(RunnerBase):
                 "method": "turn/start",
                 "params": {
                     "threadId": self._thread_id,
-                    "input": [{"type": "text", "text": self._initial_prompt()}],
+                    "input": UserInput(self._initial_prompt(), self.images).codex_content(),
                     "cwd": self.workdir,
                     "approvalPolicy": _approval_policy(c.approval_policy),
                     "sandboxPolicy": _sandbox_policy(c.sandbox, self.workdir),
@@ -792,8 +793,6 @@ class CodexAppServerRunner(RunnerBase):
 
         mode = self.cfg.approval.mode
         req = Event(kind="permission_request", source=self.source, text=text, data={**data, "auto": mode == "auto"})
-        self._emit(req)
-
         policy_tool = {
             "item/commandExecution/requestApproval": "run_command",
             "item/fileChange/requestApproval": "edit_file",
@@ -808,11 +807,14 @@ class CodexAppServerRunner(RunnerBase):
             return
 
         if mode == "auto":
+            self._emit(req)
             self._decide_approval(msg, bool(self.cfg.approval.default_allow), "auto 模式", auto=True)
         elif mode == "log":
             self._decide_approval(msg, False, "log 模式：仅记录，默认拒绝")
         else:  # ask_console —— 阻塞 pump 等待 :allow/:deny
-            got, allowed, _feedback = self.broker.wait_decision(rid, kind="permission", run=self.run, event=req)
+            got, allowed, _feedback = self.broker.wait_decision(
+                rid, kind="permission", run=self.run, event=req, on_ready=lambda: self._emit(req),
+            )
             if got and allowed is not None:
                 self._decide_approval(msg, allowed)
             else:
@@ -875,7 +877,7 @@ class CodexAppServerRunner(RunnerBase):
             payload["result"] = result or {}
         self._write(payload)
 
-    def _send_steer(self, text: str) -> bool:
+    def _send_steer(self, text: str | UserInput) -> bool:
         """仅在 pump 线程内调用，确保 turn 状态与发送操作串行化。"""
         if not self._thread_id or not self._turn_id:
             return False
@@ -886,7 +888,7 @@ class CodexAppServerRunner(RunnerBase):
                 "method": "turn/steer",
                 "params": {
                     "threadId": self._thread_id,
-                    "input": [{"type": "text", "text": text}],
+                    "input": as_input(text).codex_content(),
                     "expectedTurnId": self._turn_id,
                 },
             }
@@ -919,7 +921,7 @@ class CodexAppServerRunner(RunnerBase):
         self._turn_output = ""
         self._buffers.clear()
 
-    def _start_followup_turn(self, text: str, *, internal: bool) -> bool:
+    def _start_followup_turn(self, text: str | UserInput, *, internal: bool) -> bool:
         """在同一个 thread 上启动新 turn；turn/steer 只用于 active turn。"""
         if not self._thread_id or not self.channel or not self.channel.is_alive():
             return False
@@ -938,7 +940,7 @@ class CodexAppServerRunner(RunnerBase):
                 "method": "turn/start",
                 "params": {
                     "threadId": self._thread_id,
-                    "input": [{"type": "text", "text": text}],
+                    "input": as_input(text).codex_content(),
                     "cwd": self.workdir,
                     "approvalPolicy": _approval_policy(c.approval_policy),
                     "sandboxPolicy": _sandbox_policy(c.sandbox, self.workdir),

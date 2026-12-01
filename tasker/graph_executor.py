@@ -13,6 +13,7 @@ from pathlib import Path
 from . import console
 from .approvals import ApprovalBroker
 from .config import Config
+from .memory import summarize_output
 from .models import CompiledGraph, Event, SubTask, TaskRun, task_run_from_dict, validate_graph
 from .policy_hooks import HookChain
 from .runner_base import RunnerBase
@@ -120,8 +121,8 @@ class GraphExecutor:
         for runner in runners:
             runner.stop()
 
-    def send_message(self, target: str, text: str) -> list[str]:
-        if not text:
+    def send_message(self, target: str, text: str, images: tuple[str, ...] = ()) -> list[str]:
+        if not text and not images:
             return []
         matched: list[str] = []
         with self._active_lock:
@@ -131,7 +132,7 @@ class GraphExecutor:
             if task is None:
                 continue
             if target == "all" or target == task.executor or target == nid or target == nid.lstrip("t"):
-                if runner.send_message(text):
+                if runner.send_message(text, images):
                     matched.append(nid)
         return matched
 
@@ -526,6 +527,8 @@ class GraphExecutor:
                     self.runs[node.id] = run
 
     def _record_run(self, run: TaskRun) -> None:
+        if not self._quit.is_set():
+            summarize_output(run, self.cfg)
         if self.on_task_complete is None:
             return
         try:
@@ -581,6 +584,7 @@ class GraphExecutor:
             self._record_run(run)
             return run
 
+        runner.images = tuple(self.state.get("image_attachments", ()))
         if node.internal_loop is not None:
             runner.set_internal_loop(node.internal_loop)
         with self._active_lock:
@@ -694,7 +698,10 @@ class GraphExecutor:
             parts.append(f"完成标准: {node.acceptance}")
         deps = [d for d in self._predecessors(node.id) if d in self.runs and self.runs[d].output]
         if deps:
-            dependency_outputs = [self.runs[d].output[:max_dependency] for d in deps]
+            dependency_outputs = [
+                f"[{d}] " + (self.runs[d].output_summary or self.runs[d].output)[:max_dependency]
+                for d in deps
+            ]
             parts.append("\n依赖任务输出（作为上下文）：\n" + "\n---\n".join(dependency_outputs)[:max_dependency])
         dep_ids = [d for d in deps if self.runs[d].status == "success"]
         if dep_ids:
@@ -777,9 +784,9 @@ class GraphExecutor:
             text=content[:400],
             data={"id": req_id, "node": node.id, "title": node.title},
         )
-        self._emit(None, req)
-
-        got, approved, feedback = self.broker.wait_decision(req_id, kind="review", run=None, event=req)
+        got, approved, feedback = self.broker.wait_decision(
+            req_id, kind="review", run=None, event=req, on_ready=lambda: self._emit(None, req),
+        )
         if not got or approved is None:
             approved = bool(self.cfg.approval.default_allow)
             feedback = feedback or "（审查超时，按默认策略处理）"

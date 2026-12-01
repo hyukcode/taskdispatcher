@@ -7,7 +7,9 @@ import threading
 import time
 
 from . import console
+from .attachments import save_images
 from .approvals import ApprovalBroker
+from .composer import Composer
 from .config import Config
 from .goal_loop import GoalLoop
 from .live import HELP, LiveTui
@@ -95,23 +97,32 @@ class Repl:
         self.planner = planner
         self.evaluator = evaluator
         self.template = template
-        self._quit_requested = False  
+        self._quit_requested = False
+        self.composer = Composer()
         self.launch_dir = Path.cwd().expanduser().resolve()
         self.repository_dir: Path | None = None
 
     def run(self) -> int:
+        try:
+            return self._run()
+        finally:
+            self.composer.close()
+
+    def _run(self) -> int:
         if not self._ensure_repository_dir():
             return 1
         console.banner("tasker 交互式编排器")
         console.dim("输入目标开始编排；/help 查看命令；/quit 退出")
         while True:
             try:
-                line = input("tasker> ").strip().lstrip("﻿")
+                line = self.composer.read().strip().lstrip("﻿")
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
             if not line:
                 continue
+            if line.startswith(":"):
+                line = "/" + line[1:]
             if line.startswith("/"):
                 if not self._idle_command(line):
                     break
@@ -158,6 +169,8 @@ class Repl:
 
     def _idle_command(self, line: str) -> bool:
         parts = line[1:].split(None, 1)
+        if not parts:
+            return True
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd in ("quit", "q", "exit"):
@@ -495,15 +508,24 @@ class Repl:
             return
         if session is None:
             session = Session(session_id=new_session_id(), goal=goal)
+        if self.composer.images:
+            try:
+                session.state["image_attachments"] = list(save_images(
+                    self.composer.images, self.store.workspace(session.session_id) / "attachments",
+                ))
+            except (OSError, ValueError) as exc:
+                console.error(str(exc))
+                return
         self.session = session
         self.store.save(session)
+        self.composer.take_images()
         console.banner("执行目标")
         print(f"目标: {goal}")
         print(f"会话: {session.session_id}")
         print()
 
         think_level = "off" if self.cfg.display.level == "minimal" else "full"
-        tui = LiveTui(think_level=think_level, display_level=self.cfg.display.level)
+        tui = LiveTui(think_level=think_level, display_level=self.cfg.display.level, composer=self.composer)
         loop = GoalLoop(
             self.cfg, self.broker, self.store, emit=tui.emit,
             planner=self.planner, evaluator=self.evaluator,
@@ -515,14 +537,16 @@ class Repl:
             loop.run_goal(goal, session)
 
         th = threading.Thread(target=worker, daemon=True, name="goal-loop")
-        th.start()
-
         tui.start()
+        th.start()
         try:
             while th.is_alive():
                 for cmd in tui.poll_commands():
                     self._handle_command(cmd, loop, tui)
                 time.sleep(0.1)
+        except KeyboardInterrupt:
+            loop.stop()
+            th.join()
         finally:
             tui.stop()
         th.join()
@@ -533,10 +557,24 @@ class Repl:
         ctype = cmd["type"]
         if ctype == "noop":
             return
+        if ctype == "decision":
+            resolved = self.broker.resolve(cmd["id"], allowed=cmd["allowed"], feedback=cmd.get("feedback", ""))
+            if not resolved:
+                tui.composer.approvals.remove(cmd["id"])
+                console.warn("该审批已结束或过期，没有修改其他请求")
+            return
         if ctype == "msg":
-            matched = loop.send_message(cmd["target"], cmd["text"])
+            images = cmd.get("images", ())
+            try:
+                stored = save_images(images, self.store.workspace(self.session.session_id) / "attachments") if images else ()
+                matched = loop.send_message(cmd["target"], cmd["text"], stored)
+            except (OSError, ValueError) as exc:
+                self.composer.restore_images(images)
+                console.error(str(exc))
+                return
             if not matched:
-                console.warn("没有匹配的活跃 agent（或已结束）")
+                self.composer.restore_images(images)
+                console.warn("没有匹配的活跃 agent（或已结束）；图片已保留")
             else:
                 console.info(f"消息已注入: {', '.join(matched)}")
             return
@@ -577,7 +615,13 @@ class Repl:
             self._show_status(loop, tui)
         elif c == "plan":
             console.dim("计划详情见上方拆分输出")
-        elif c in ("new", "restart", "resume", "continue"):
+        elif c == "pause":
+            tui.pause()
+            console.dim("消息转发已暂停，/resume 恢复")
+        elif c == "resume":
+            tui.resume()
+            console.dim("消息转发已恢复")
+        elif c in ("new", "restart", "continue"):
             console.dim("当前任务仍在执行；请等待结束后在 tasker> 提示符下使用 /new、/restart 或 /continue")
         else:
             console.dim(f"未知指令 :{c}，输入 :help 查看")
@@ -592,7 +636,7 @@ class Repl:
             console.ok(f"目标已达成（第 {session.iteration} 轮）")
             summary = session.state.get("last_summary", "")
             if summary:
-                print(summary[:2000])
+                console.markdown(summary)
         elif session.status == "paused":
             console.warn(f"已达 {session.iteration} 轮仍未达成，回到 REPL")
             console.dim(

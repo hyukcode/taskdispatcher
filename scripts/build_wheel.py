@@ -13,11 +13,13 @@
 """
 from __future__ import annotations
 
+import ast
 import base64
 import csv
 import hashlib
 import io
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -58,9 +60,13 @@ def _metadata() -> str:
     lines = ["Metadata-Version: 2.1", f"Name: {NAME}", f"Version: {VERSION}"]
     lines.append("Requires-Python: >=3.9")
     lines.append("License: MIT")
-    # 运行时依赖必须声明，否则 pip 从 PyPI 安装时不会自动拉取（尤其 tp-wy 模板包）
-    lines.append("Requires-Dist: claude-agent-sdk")
-    lines.append("Requires-Dist: tp-wy (>=0.2.0)")
+    # 与项目配置保持一致，避免新增功能的依赖漏进离线 wheel。
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r"(?ms)^dependencies\s*=\s*(\[.*?\])", project)
+    if match is None:
+        raise RuntimeError("pyproject.toml 中缺少 dependencies")
+    for requirement in ast.literal_eval(match.group(1)):
+        lines.append(f"Requires-Dist: {requirement}")
     return "\n".join(lines) + "\n"
 
 WHEEL = """\

@@ -112,9 +112,7 @@ def _out(text: str, stream=None, **kw) -> None:
 
 
 def banner(text: str) -> None:
-    _out(paint("═══════════════════════════════════════════════", "cyan"))
-    _out(paint(text, "bold", "cyan"))
-    _out(paint("═══════════════════════════════════════════════", "cyan"))
+    _out("\n" + paint("• " + text, "bold"))
 
 
 def info(text: str) -> None:
@@ -148,3 +146,11 @@ def event_line(summary: str, source: str = "") -> None:
 
 def status_line(icon: str, text: str, color: str = "cyan") -> None:
     _out(paint(f"{icon} {text}", color))
+
+
+def markdown(text: str) -> None:
+    if sys.stdout.isatty():
+        from .markdown_view import render_markdown
+        _out(render_markdown(text, color=_use_color()))
+    else:
+        _out(text)

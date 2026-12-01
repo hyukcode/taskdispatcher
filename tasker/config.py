@@ -110,6 +110,7 @@ class RuntimeConfig:
 
     input_queue_maxsize: int = 64
     event_queue_maxsize: int = 2048
+    summarize_outputs: bool = True
     max_context_chars: int = 16000
     max_dependency_chars: int = 8000
     max_state_chars: int = 2000
@@ -375,6 +376,8 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
 
     d = section("runtime")
     if d is not None:
+        if "summarize_outputs" in d:
+            cfg.runtime.summarize_outputs = as_bool(d["summarize_outputs"], "runtime.summarize_outputs")
         cfg.runtime.input_queue_maxsize = int(d.get("input_queue_maxsize", cfg.runtime.input_queue_maxsize))
         cfg.runtime.event_queue_maxsize = int(d.get("event_queue_maxsize", cfg.runtime.event_queue_maxsize))
         cfg.runtime.max_context_chars = int(d.get("max_context_chars", cfg.runtime.max_context_chars))
@@ -484,6 +487,7 @@ def save_example_config(path: str | Path) -> None:
         "runtime": {
             "input_queue_maxsize": 64,
             "event_queue_maxsize": 2048,
+            "summarize_outputs": True,
             "max_context_chars": 16000,
             "max_dependency_chars": 8000,
             "max_state_chars": 2000,

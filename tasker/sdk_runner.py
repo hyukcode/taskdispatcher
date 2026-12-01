@@ -7,6 +7,7 @@ import logging
 import time
 from concurrent import futures
 
+from .attachments import UserInput, as_input
 from .config import Config
 from .formatting import compact_json as _compact
 from .loop_protocol import parse_loop_decision
@@ -68,7 +69,7 @@ class SdkClaudeRunner(RunnerBase):
         async with sdk.ClaudeSDKClient(options=opts) as client:
             self._client = client
             self._query_lock = asyncio.Lock()
-            await self._query(client, self._sys_prompt())
+            await self._query(client, UserInput(self._sys_prompt(), self.images))
             input_task = asyncio.create_task(self._consume_input(client))
             try:
                 while not self._stop.is_set():
@@ -90,9 +91,18 @@ class SdkClaudeRunner(RunnerBase):
                 except asyncio.CancelledError:
                     pass
 
-    async def _query(self, client, text: str) -> None:
+    async def _query(self, client, text: str | UserInput) -> None:
+        message = as_input(text)
         async with self._query_lock:
-            await client.query(text)
+            if not message.images:
+                await client.query(message.text)
+                return
+
+            async def messages():
+                yield {"type": "user", "session_id": "default", "parent_tool_use_id": None,
+                       "message": {"role": "user", "content": message.claude_content()}}
+
+            await client.query(messages())
 
     async def _consume_input(self, client) -> None:
         """在 SDK 所属事件循环中顺序消费用户注入，避免并发 query。"""
@@ -174,8 +184,6 @@ class SdkClaudeRunner(RunnerBase):
             text=f"{tool_name} {_compact(input_data, 120)}",
             data={"tool": tool_name, "input": input_data, "id": tool_use_id, "tool_use_id": tool_use_id, "auto": mode == "auto"},
         )
-        self._emit(req)
-
         hook = self.before_tool(tool_name, input_data if isinstance(input_data, dict) else {})
         if not hook.allowed:
             self._permission_result(req, False, hook.message)
@@ -187,6 +195,7 @@ class SdkClaudeRunner(RunnerBase):
             return sdk.PermissionResultDeny(message=policy.reason)
 
         if mode == "auto":
+            self._emit(req)
             allowed = self.cfg.approval.default_allow
             self._permission_result(req, allowed)
             return sdk.PermissionResultAllow() if allowed else sdk.PermissionResultDeny(message="auto 模式拒绝")
@@ -202,6 +211,7 @@ class SdkClaudeRunner(RunnerBase):
                 loop.call_soon_threadsafe(fut.set_result, allowed)
 
         self.broker.register_async(tool_use_id, kind="permission", run=self.run, event=req, resolver=_resolve)
+        self._emit(req)
         try:
             allowed = await asyncio.wait_for(fut, self.cfg.approval.timeout)
         except (asyncio.TimeoutError, futures.TimeoutError):

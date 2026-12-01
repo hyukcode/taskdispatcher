@@ -17,16 +17,20 @@ class ApprovalBroker:
         self._lock = threading.Lock()
 
     # ---------- 同步阻塞（threading.Event） ----------
-    def wait_decision(self, req_id: str, *, kind: str, run: TaskRun | None = None, event: Event | None = None, timeout: float | None = None) -> tuple[bool, bool | None, str]:
+    def wait_decision(self, req_id: str, *, kind: str, run: TaskRun | None = None, event: Event | None = None, timeout: float | None = None, on_ready=None) -> tuple[bool, bool | None, str]:
         """阻塞当前线程等待决策，返回 (got, allowed, feedback)。"""
         timeout = self.cfg.timeout if timeout is None else timeout
         ev = threading.Event()
         holder: dict = {"allowed": None, "feedback": ""}
         with self._lock:
             self._pending[req_id] = {"kind": kind, "run": run, "event": event, "_ev": ev, "_holder": holder}
-        got = ev.wait(timeout=timeout)
-        with self._lock:
-            self._pending.pop(req_id, None)
+        try:
+            if on_ready is not None:
+                on_ready()
+            got = ev.wait(timeout=timeout)
+        finally:
+            with self._lock:
+                self._pending.pop(req_id, None)
         return got, holder["allowed"], holder["feedback"]
 
     # ---------- 异步阻塞（asyncio.Future，由调用方 resolve） ----------

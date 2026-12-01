@@ -14,6 +14,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Callable, Optional
 
+from .attachments import UserInput
 from .approvals import ApprovalBroker
 from .config import Config
 from .models import Event, TaskLoop, TaskRun
@@ -62,6 +63,7 @@ class RunnerBase(ABC):
         self.workdir = workdir
         self.on_event = on_event
         self.prompt = prompt
+        self.images: tuple[str, ...] = ()
         self.broker = broker or ApprovalBroker(cfg.approval)
         self.tool_catalog = tool_catalog
         self.hook_chain = hook_chain or HookChain()
@@ -223,7 +225,7 @@ class RunnerBase(ABC):
             self._input_closed = True
             self._input_queue.put(_INPUT_STOP)
 
-    def _take_input_nowait(self) -> tuple[bool, str | None]:
+    def _take_input_nowait(self) -> tuple[bool, UserInput | None]:
         """取一条待发送消息，返回 ``(是否取到, 消息)``。``None`` 表示关闭。"""
         with self._input_lock:
             try:
@@ -232,7 +234,7 @@ class RunnerBase(ABC):
                 return False, None
         if item is _INPUT_STOP:
             return True, None
-        return True, str(item)
+        return True, item
 
     def _close_event_queue(self) -> None:
         with self._event_close_lock:
@@ -245,9 +247,9 @@ class RunnerBase(ABC):
         """强制停止具体传输；默认行为仅设置 stop event。"""
 
     # ---------- 公共消息/审批/事件接口 ----------
-    def send_message(self, text: str) -> bool:
+    def send_message(self, text: str, images: tuple[str, ...] = ()) -> bool:
         if (
-            not text
+            (not text and not images)
             or self._stop.is_set()
             or self._closed
             or self.run.status == "failed"
@@ -261,9 +263,9 @@ class RunnerBase(ABC):
             # 不会排在由该消息触发的 agent 输出之后。
             self._interactions.append(text)
             self._injection_ts = time.time()
-            self._emit(Event(kind="user_message", source=self.source, text=text, data={"queued": True}))
+            self._emit(Event(kind="user_message", source=self.source, text=text, data={"queued": True, "images": list(images)}))
             try:
-                self._input_queue.put_nowait(text)
+                self._input_queue.put_nowait(UserInput(text, tuple(images)))
             except Exception as exc:  # noqa: BLE001
                 self._emit(Event(kind="error", source=self.source, text=f"注入消息失败: {exc}"))
                 return False

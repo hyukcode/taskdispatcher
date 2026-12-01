@@ -522,8 +522,8 @@ class GoalLoop:
         finally:
             self.current = None
 
-    def send_message(self, target: str, text: str) -> list[str]:
-        return self.current.send_message(target, text) if self.current else []
+    def send_message(self, target: str, text: str, images: tuple[str, ...] = ()) -> list[str]:
+        return self.current.send_message(target, text, images) if self.current else []
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -533,7 +533,7 @@ class GoalLoop:
     def _summarize(self, runs) -> str:
         parts = []
         for r in runs:
-            parts.append(f"[{r.task.id} {r.task.executor}] {r.status}: {r.output[:1500]}")
+            parts.append(f"[{r.task.id} {r.task.executor}] {r.status}: {(r.output_summary or r.output)[:1500]}")
         return "\n".join(parts)
 
     def _code_agent_evaluator(self, goal: str, state: dict, summary: str, session: Session) -> dict:

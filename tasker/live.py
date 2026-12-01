@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-import os
+import asyncio
+import json
 import queue
 import logging
 import sys
+import time
 import threading
 
 from . import console
+from .composer import Composer, interactive_terminal
+from .approval_menu import ApprovalMenu
+from .markdown_view import render_markdown
 from .formatting import compact_json
 from .models import Event, TaskRun
 
@@ -16,7 +21,7 @@ from .models import Event, TaskRun
 logger = logging.getLogger(__name__)
 
 HELP = """\
-输入指令（agent 运行期间随时可用）：
+输入指令（agent 运行期间随时可用；/ 与 : 前缀均支持）：
 
   @all <消息>          发送给当前所有运行中的 agent
   @claude <消息>       只发给 claude 执行的任务
@@ -33,7 +38,7 @@ HELP = """\
   :continue            执行中无操作；结束后在 tasker> 下继续会话
   :new / :restart      执行中不可切换；结束后在 tasker> 下使用对应命令
   :pause / :resume     暂停输入转发 / 恢复
-  :quit / quit / exit  终止所有运行中的 agent 并退出程序（或 Ctrl+C）
+  :quit / quit / exit  终止所有运行中的 agent 并退出程序（或 Ctrl+D；Esc / 空输入 Ctrl+C 停止当前任务）
 """
 
 _CORE_KINDS = frozenset(
@@ -53,27 +58,20 @@ _CORE_KINDS = frozenset(
 )
 _DETAIL_KINDS = _CORE_KINDS | frozenset({"thinking", "system", "usage"})
 
-APPROVAL_BANNER = """\
-╔══════════════════════════════════════════════════════════╗
-║  🛡️  审批请求 — 请立即决定                               ║
-║                                                        ║
-║   输入 :allow  批准该操作                                ║
-║   输入 :deny   拒绝该操作                                ║
-║   输入 :help   查看全部指令                              ║
-╚══════════════════════════════════════════════════════════╝"""
+APPROVAL_BANNER = "需要你的确认：/allow 批准 · /deny 拒绝；人工审查使用 /approve 或 /reject <反馈>"
 
 
 def parse_input_line(raw: str) -> dict:
     s = raw.strip()
     if not s:
         return {"type": "noop"}
-    if s.startswith(":"):
+    if s.startswith((":", "/")):
         parts = s[1:].split(None, 1)
-        cmd = (parts[0] or "").lower()
+        if not parts:
+            return {"type": "noop"}
+        cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         return {"type": "cmd", "cmd": cmd, "arg": arg}
-    if s.lower() == "/stop":
-        return {"type": "cmd", "cmd": "stop", "arg": ""}
     if s.lower() in ("quit", "q", "exit", "/quit", "/q", "/exit"):
         return {"type": "cmd", "cmd": "quit", "arg": ""}
     if s.startswith("@"):
@@ -84,119 +82,10 @@ def parse_input_line(raw: str) -> dict:
     return {"type": "msg", "target": "all", "text": s}
 
 
-_raw_buf = b""
-
-
-class TerminalSession:
-    """管理一次交互式终端会话的 raw mode 生命周期。"""
-
-    def __init__(self):
-        self._saved_attrs = None
-        self._active = False
-
-    @staticmethod
-    def available() -> bool:
-        try:
-            return bool(sys.stdin.isatty() and sys.stdout.isatty())
-        except (AttributeError, OSError) as exc:
-            logger.debug("检测交互式终端失败: %s", exc, exc_info=True)
-            return False
-
-    def start(self) -> bool:
-        global _raw_buf
-        _raw_buf = b""
-        if not self.available():
-            return False
-        if os.name == "nt":
-            return True
-
-        import termios
-        import tty
-
-        try:
-            fd = sys.stdin.fileno()
-            self._saved_attrs = termios.tcgetattr(fd)
-            tty.setraw(fd)
-            self._active = True
-        except (AttributeError, OSError, ValueError) as exc:
-            logger.debug("终端 raw mode 初始化失败: %s", exc, exc_info=True)
-            self._saved_attrs = None
-        return self._active or os.name == "nt"
-
-    def stop(self) -> None:
-        if not self._active or self._saved_attrs is None:
-            return
-        import termios
-
-        try:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._saved_attrs)
-        except (OSError, ValueError) as exc:
-            logger.debug("恢复终端属性失败: %s", exc, exc_info=True)
-        finally:
-            self._active = False
-            self._saved_attrs = None
-
-
-def _raw_char() -> str:
-    if sys.platform == "win32":
-        import msvcrt
-        if not msvcrt.kbhit():
-            return ""
-        try:
-            ch = msvcrt.getwch()
-        except UnicodeDecodeError:
-            return ""
-        if ch in ("\x00", "\xe0"):
-            try:
-                msvcrt.getwch()
-            except (AttributeError, OSError, UnicodeDecodeError) as exc:
-                logger.debug("读取 Windows 终端字符失败: %s", exc, exc_info=True)
-            return ""
-        return ch
-    else:
-        return _raw_char_unix()
-
-
-def _raw_char_unix() -> str:
-    global _raw_buf
-    import select
-
-    fd = sys.stdin.fileno()
-    try:
-        if not select.select([fd], [], [], 0.1)[0]:
-            return ""
-        b = os.read(fd, 1)
-    except (OSError, ValueError) as exc:
-        logger.debug("读取 Unix 终端字符失败: %s", exc, exc_info=True)
-        return ""
-    if not b:
-        return "\x04"
-    _raw_buf += b
-    try:
-        ch = _raw_buf.decode("utf-8")
-        _raw_buf = b""
-    except UnicodeDecodeError:
-        return ""
-    if ch == "\x1b":
-        _drain_esc_seq()
-        return ""
-    return ch
-
-
-def _drain_esc_seq() -> None:
-    import select
-    fd = sys.stdin.fileno()
-    try:
-        while select.select([fd], [], [], 0.02)[0]:
-            os.read(fd, 1)
-    except (OSError, ValueError) as exc:
-        logger.debug("清理终端 escape sequence 失败: %s", exc, exc_info=True)
-
-
 class LiveTui:
-    """精简实时输出 + 输入行锚定底部 + 审批抑制。"""
+    """事件展示和命令队列；输入编辑与终端恢复由 Composer 管理。"""
 
-    def __init__(self, think_level: str = "full", input_enabled: bool = True, display_level: str = "verbose"):
+    def __init__(self, think_level: str = "full", input_enabled: bool = True, display_level: str = "verbose", composer: Composer | None = None):
         self.think_level = think_level
         self.input_enabled = input_enabled
         self.display_level = display_level
@@ -209,9 +98,12 @@ class LiveTui:
         self._hold = threading.Event()
         self._hold.clear()
         self._event_counts: dict[str, int] = {}
-        self._input_buf = ""
-        self._prompt = "tasker> "
-        self._terminal = TerminalSession()
+        self.composer = composer or Composer()
+        self.composer.approvals = ApprovalMenu()
+        self._ready = threading.Event()
+        self._started_at = time.monotonic()
+        self._status = "Working"
+        self._pending_approvals: dict[str, str] = {}
         self._interactive = False
         self._output_hook = None
         self._previous_output_hook = None
@@ -239,68 +131,51 @@ class LiveTui:
         self._started = True
         if not self.input_enabled:
             return
-        self._interactive = self._terminal.start()
+        self._interactive = interactive_terminal()
         if not self._interactive:
             return
         self._output_hook = self._console_hook
         self._previous_output_hook = console.set_output_hook(self._output_hook)
-        self.print_raw(console.paint("▶ tasker 已连接。输入 :help 查看指令；审批时用 :allow / :deny 决定。", "dim"))
         self._input_thread = threading.Thread(target=self._read_loop, daemon=True, name="tui-input")
         self._input_thread.start()
+        self._ready.wait(timeout=3)
 
     def _console_hook(self, text: str) -> None:
         self.print_raw(text)
 
     def _read_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                ch = _raw_char()
-            except Exception:
-                logger.exception("实时输入线程异常")
-                break
-            if not ch:
-                continue
+        try:
+            asyncio.run(self.composer.read_commands(
+                self._stop, self._ready, self._submit, self._status_text,
+            ))
+        except Exception:
+            logger.exception("终端输入异常")
+            self._cmds.put({"type": "cmd", "cmd": "stop", "arg": ""})
+        finally:
+            self._ready.set()
 
-            with self._print_lock:
-                if ch in ("\r", "\n"):
-                    self._handle_enter()
-                elif ch in ("\x08", "\x7f"):
-                    self._handle_backspace()
-                elif ch == "\x03":
-                    self._input_buf = ""
-                    self._redraw()
-                    self._cmds.put({"type": "cmd", "cmd": "quit", "arg": ""})
-                    self._stop.set()
-                    break
-                elif ch in ("\x04", "\x1a"):
-                    self._cmds.put({"type": "cmd", "cmd": "quit", "arg": ""})
-                    self._input_buf = ""
-                    self._redraw()
-                    self._stop.set()
-                    break
-                elif ch >= " " or ch == "\t":
-                    self._input_buf += ch
-                    sys.stdout.write(ch)
-                    sys.stdout.flush()
+    def _submit(self, line: str | dict) -> None:
+        if isinstance(line, dict):
+            self._cmds.put(line)
+            return
+        command = parse_input_line(line)
+        if self._paused and command["type"] == "msg":
+            self.print_raw("消息转发已暂停，输入 /resume 恢复")
+            return
+        if command["type"] == "msg" and self.composer.images:
+            command["images"] = self.composer.take_images()
+        self._cmds.put(command)
 
-    def _handle_enter(self) -> None:
-        line = self._input_buf
-        self._input_buf = ""
-        sys.stdout.write("\r\033[K")
-        sys.stdout.write(f"{self._prompt}{line}\n")
-        sys.stdout.flush()
-        if line.strip():
-            if not self._paused:
-                self._cmds.put(parse_input_line(line))
-            else:
-                self._write_locked(console.paint("（输入转发已暂停，:resume 恢复）", "dim"))
-        self._redraw()
-
-    def _handle_backspace(self) -> None:
-        if self._input_buf:
-            self._input_buf = self._input_buf[:-1]
-            sys.stdout.write("\b \b")
-            sys.stdout.flush()
+    def _status_text(self) -> str:
+        elapsed = int(time.monotonic() - self._started_at)
+        status = self._status
+        if self._hold.is_set():
+            status = "等待审批 · /allow 批准 · /deny 拒绝"
+            if "review_request" in self._pending_approvals.values():
+                status = "等待审查 · /approve 通过 · /reject <反馈> 驳回"
+        elif self._paused:
+            status = "消息转发已暂停 · /resume 恢复"
+        return f"• {status} · ctrl+g 审批菜单 · {elapsed}s"
 
     def poll_commands(self, timeout: float = 0.1) -> list[dict]:
         out: list[dict] = []
@@ -312,7 +187,7 @@ class LiveTui:
             pass
         return out
 
-    # ---------- 审批抑制 ----------
+    # ---------- 审批状态 ----------
     def hold_for_approval(self) -> None:
         with self._print_lock:
             self._hold_for_approval_locked()
@@ -325,7 +200,8 @@ class LiveTui:
 
     def release_hold(self) -> None:
         with self._print_lock:
-            self._hold.clear()
+            if not self._pending_approvals:
+                self._hold.clear()
 
     @property
     def is_held(self) -> bool:
@@ -337,22 +213,13 @@ class LiveTui:
             self._write_locked(text)
 
     def _write_locked(self, text: str) -> None:
-        sys.stdout.write("\r\033[K")
+        # patch_stdout 在编辑器运行时把输出插入输入区上方，保留光标与草稿。
         sys.stdout.write(text + "\n")
-        self._redraw()
-
-    def _redraw(self) -> None:
-        sys.stdout.write(f"\r{self._prompt}{self._input_buf}")
         sys.stdout.flush()
 
     def emit(self, run: TaskRun | None, event: Event, source_tag: str = "") -> None:
         tag = self._event_tag(run, event, source_tag)
         kind = event.kind
-
-        if self._hold.is_set() and kind not in (
-            "permission_request", "permission_result", "review_request", "review_result", "error", "result", "user_message"
-        ):
-            return
 
         if self.display_level == "debug":
             visible = True
@@ -368,15 +235,27 @@ class LiveTui:
         if not self._interactive:
             with self._print_lock:
                 self._event_counts[kind] = self._event_counts.get(kind, 0) + 1
-                console.event_line(event.summary(), source=tag)
+                text = event.text if kind in ("text", "result") else event.summary()
+                console.event_line(text, source=tag)
             return
 
         with self._print_lock:
             self._event_counts[kind] = self._event_counts.get(kind, 0) + 1
             if kind in ("permission_request", "review_request") and not event.data.get("auto"):
+                request_id = str(event.data.get("id") or tag)
+                self._pending_approvals[request_id] = kind
+                title = f"{tag} · {event.data.get('tool') or event.data.get('title') or '操作'}"
+                self.composer.offer_approval(request_id, title, review=kind == "review_request")
                 self._hold_for_approval_locked()
             elif kind in ("permission_result", "review_result"):
-                self._hold.clear()
+                request_id = str(event.data.get("id") or tag)
+                self._pending_approvals.pop(request_id, None)
+                self.composer.approvals.remove(request_id)
+                if not self._pending_approvals:
+                    self._hold.clear()
+            if kind in ("thinking", "tool_use", "text", "result"):
+                labels = {"thinking": "Thinking", "tool_use": "Running tool", "text": "Working", "result": "Completed"}
+                self._status = f"{tag} · {labels[kind]}"
             renderer = self._renderers.get(kind, self._emit_generic_locked)
             renderer(tag, event)
 
@@ -392,22 +271,23 @@ class LiveTui:
         return event.source
 
     def _emit_user_message_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] 👤 {event.text}", "cyan"))
+        self._write_locked(console.paint(f"[{tag}] › {event.text}", "cyan"))
 
     def _emit_error_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] ❌ {event.text}", "red"))
+        self._write_locked(console.paint(f"[{tag}] ✗ {event.text}", "red"))
 
     def _emit_result_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] 🏁 {_truncate(event.text, 200)}", "green"))
+        self._write_locked(console.paint(f"[{tag}] ✓ 完成", "green"))
+        self._write_locked(render_markdown(event.text, color=console._use_color()))
 
     def _emit_interaction_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] 🔁 {event.text}", "magenta"))
+        self._write_locked(console.paint(f"[{tag}] · {event.text}", "magenta"))
 
     def _emit_system_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] ⚙ {event.text}", "dim"))
+        self._write_locked(console.paint(f"[{tag}] · {event.text}", "dim"))
 
     def _emit_raw_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] 🧪 {event.text[:120]}", "dim"))
+        self._write_locked(console.paint(f"[{tag}] · {event.text[:120]}", "dim"))
 
     def _emit_generic_locked(self, tag: str, event: Event) -> None:
         self._write_locked(f"[{tag}] [{event.kind}] {event.text[:120]}")
@@ -420,17 +300,17 @@ class LiveTui:
             text = _truncate(text, 200)
         else:
             text = _truncate(text, 120)
-        self._write_locked(console.paint(f"[{tag}] 💭 {text}", "dim"))
+        self._write_locked(console.paint(f"[{tag}] · {text}", "dim"))
 
     def _emit_tool_use_locked(self, tag: str, event: Event) -> None:
         name = event.data.get("tool", event.data.get("name", "?"))
         inp = event.data.get("input", {})
         summary = _fmt_tool_input_compact(inp)
-        self._write_locked(f"[{tag}] 🔧 {name}  {summary}")
+        self._write_locked(f"[{tag}] • {name}  {summary}")
 
     def _emit_tool_result_locked(self, tag: str, event: Event) -> None:
         is_err = event.data.get("is_error", False)
-        icon = "❌" if is_err else "📥"
+        icon = "✗" if is_err else "└"
         text = _truncate(_oneliner(event.text), 200)
         line = f"[{tag}] {icon} {text}"
         self._write_locked(console.paint(line, "red") if is_err else line)
@@ -443,42 +323,41 @@ class LiveTui:
             if value is not None:
                 parts.append(f"{label}={value}")
         text = event.text or " ".join(parts) or "用量已更新"
-        self._write_locked(console.paint(f"[{tag}] 📊 {_truncate(text, 180)}", "dim"))
+        self._write_locked(console.paint(f"[{tag}] · {_truncate(text, 180)}", "dim"))
 
     def _emit_text_locked(self, tag: str, event: Event) -> None:
         lines = (event.text or "").strip().splitlines()
         if not lines:
             return
-        shown = lines[:3]
-        for ln in shown:
-            self._write_locked(f"[{tag}] 💬 {ln[:200]}")
-        if len(lines) > 3:
-            self._write_locked(console.paint(f"         …（共 {len(lines)} 行，完整内容见 raw 日志）", "dim"))
+        self._write_locked(console.paint(f"• {tag}", "bold"))
+        self._write_locked(render_markdown(event.text, color=console._use_color()))
 
     def _emit_permission_request_locked(self, tag: str, event: Event) -> None:
         if event.data.get("auto"):
             return
         tool = event.data.get("tool", "?")
         inp = event.data.get("input", {})
-        req_id = event.data.get("id", "")[:16]
-        self._write_locked(console.paint(f"[{tag}] 🛡️ 审批  {tool}", "bold", "yellow"))
-        self._write_locked(f"         id={req_id}  {_fmt_tool_input_compact(inp)}")
+        req_id = event.data.get("id", "")
+        self._write_locked(console.paint(f"[{tag}] ! 审批  {tool}", "bold", "yellow"))
+        self._write_locked(f"  id={req_id}")
+        details = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, indent=2, default=str)
+        self._write_locked(details)
 
     def _emit_permission_result_locked(self, tag: str, event: Event) -> None:
         if event.data.get("auto"):
             return
         allowed = event.data.get("allowed")
         if allowed is True:
-            self._write_locked(console.paint(f"[{tag}] ✅ 已批准", "green"))
+            self._write_locked(console.paint(f"[{tag}] ✓ 已批准", "green"))
         elif allowed is False:
-            self._write_locked(console.paint(f"[{tag}] ⛔ 已拒绝", "red"))
+            self._write_locked(console.paint(f"[{tag}] ✗ 已拒绝", "red"))
         else:
-            self._write_locked(f"[{tag}] ❔ {event.text[:120]}")
+            self._write_locked(f"[{tag}] ? {event.text[:120]}")
 
     def _emit_review_request_locked(self, tag: str, event: Event) -> None:
         node = event.data.get("node", "")
         title = event.data.get("title", "人工审查")
-        self._write_locked(console.paint(f"[{tag}] 👁️ 人工审查点 {node} — {title}", "bold", "yellow"))
+        self._write_locked(console.paint(f"[{tag}] ! 人工审查点 {node} — {title}", "bold", "yellow"))
         self._write_locked("         输入 :approve 通过 | :reject <反馈> 驳回重跑")
         if event.text:
             self._write_locked(f"         {_truncate(event.text, 200)}")
@@ -486,11 +365,11 @@ class LiveTui:
     def _emit_review_result_locked(self, tag: str, event: Event) -> None:
         approved = event.data.get("approved")
         if approved is True:
-            self._write_locked(console.paint(f"[{tag}] ✅ 审查通过", "green"))
+            self._write_locked(console.paint(f"[{tag}] ✓ 审查通过", "green"))
         elif approved is False:
-            self._write_locked(console.paint(f"[{tag}] ↩️ 审查驳回：{_truncate(event.text, 160)}", "yellow"))
+            self._write_locked(console.paint(f"[{tag}] ↩ 审查驳回：{_truncate(event.text, 160)}", "yellow"))
         else:
-            self._write_locked(f"[{tag}] ❔ 审查结果 {_truncate(event.text, 160)}")
+            self._write_locked(f"[{tag}] ? 审查结果 {_truncate(event.text, 160)}")
 
     def pause(self) -> None:
         self._paused = True
@@ -500,14 +379,13 @@ class LiveTui:
 
     def stop(self) -> None:
         self._stop.set()
-        self._terminal.stop()
+        if self._input_thread and self._input_thread.is_alive():
+            self._input_thread.join()
         if self._output_hook is not None:
             console.restore_output_hook(self._output_hook, self._previous_output_hook)
             self._output_hook = None
             self._previous_output_hook = None
         self._interactive = False
-        if self._input_thread and self._input_thread.is_alive():
-            self._input_thread.join(timeout=1.0)
 
 
 def _truncate(text: str, width: int) -> str:

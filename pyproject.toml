@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multicc"
-version = "0.6.6"
+version = "0.7.2"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
-dependencies = ["claude-agent-sdk", "tp-wy>=0.2.0"]
+dependencies = ["claude-agent-sdk", "tp-wy>=0.2.0", "prompt_toolkit>=3.0.48,<4", "rich>=13.9,<15", "Pillow>=10.4,<13"]
 
 [project.scripts]
 tasker = "tasker.main:main"

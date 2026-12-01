@@ -322,6 +322,9 @@ class TaskRun:
     # 同一任务发生执行器故障转移时，按时间顺序保存每次尝试的摘要。
     attempts: list[dict] = field(default_factory=list)
 
+    output_summary: str = ""
+    summary_attempted: bool = False
+
     @property
     def duration(self) -> float:
         return (self.ended_at - self.started_at) if self.ended_at else 0.0
@@ -345,6 +348,8 @@ def task_run_to_dict(run: TaskRun) -> dict:
         "task": subtask_to_dict(run.task),
         "status": run.status,
         "output": run.output,
+        "output_summary": run.output_summary,
+        "summary_attempted": run.summary_attempted,
         "exit_code": run.exit_code,
         "error": run.error,
         "started_at": run.started_at,
@@ -378,6 +383,8 @@ def task_run_from_dict(data: dict, task: SubTask | None = None) -> TaskRun:
         task=saved_task,
         status=str(data.get("status", "pending")),
         output=str(data.get("output", "") or ""),
+        output_summary=str(data.get("output_summary", "") or ""),
+        summary_attempted=bool(data.get("summary_attempted", False)),
         exit_code=exit_code,
         error=str(data.get("error", "") or ""),
         started_at=float(data.get("started_at", 0.0) or 0.0),
