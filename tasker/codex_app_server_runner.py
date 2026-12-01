@@ -658,6 +658,8 @@ class CodexAppServerRunner(RunnerBase):
         for item_id, buf in list(self._buffers.items()):
             if buf["parts"]:
                 text = "".join(buf["parts"])
+                if buf["kind"] == "text":
+                    self._turn_output = text
                 if buf["kind"] == "plan":
                     self._emit(
                         Event(

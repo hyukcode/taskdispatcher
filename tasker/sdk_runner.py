@@ -58,6 +58,7 @@ class SdkClaudeRunner(RunnerBase):
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client = None
+        self._async_task: asyncio.Task | None = None
         self._tool_names: dict[str, str] = {}
         self._tool_inputs: dict[str, dict] = {}
         self._next_loop_prompt = ""
@@ -67,10 +68,19 @@ class SdkClaudeRunner(RunnerBase):
             raise RuntimeError("未安装 claude-agent-sdk：请先 `pip install claude-agent-sdk`（仅 --use-sdk 需要）")
 
     def _run_transport(self) -> None:
-        asyncio.run(self._arun())
+        try:
+            asyncio.run(self._arun())
+        except asyncio.CancelledError:
+            if not self._stop.is_set():
+                raise
+        finally:
+            self._client = None
+            self._async_task = None
+            self._loop = None
 
     async def _arun(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self._async_task = asyncio.current_task()
         opts = self._build_options()
         async with sdk.ClaudeSDKClient(options=opts) as client:
             self._client = client
@@ -186,21 +196,19 @@ class SdkClaudeRunner(RunnerBase):
             )
         return prompt
 
-    def _finalize_transport(self) -> None:
-        """断开 SDK 传输，让 receive_response() 结束。"""
-        client = self._client
-        if client is not None:
-            try:
-                client.disconnect()
-            except Exception:
-                logger.debug("Claude SDK disconnect 失败", exc_info=True)
-
     def _stop_transport(self) -> None:
-        if self._client is not None:
+        # 在创建 SDK 上下文的任务内退出，由 __aexit__ 等待 disconnect。
+        loop, task = self._loop, self._async_task
+        if loop is not None and task is not None:
             try:
-                self._client.disconnect()
-            except Exception:
-                logger.debug("Claude SDK stop disconnect 失败", exc_info=True)
+                loop.call_soon_threadsafe(self._cancel_task, task)
+            except RuntimeError:
+                pass  # 事件循环已经结束，无需再次清理。
+
+    @staticmethod
+    def _cancel_task(task: asyncio.Task) -> None:
+        if not task.done() and not task.cancelling():
+            task.cancel()
 
     async def _can_use_tool(
         self,
@@ -480,6 +488,8 @@ class SdkClaudeRunner(RunnerBase):
                 source=self.source,
                 text=self.run.output,
                 data={
+                    "is_error": bool(msg.is_error),
+                    "status": self.run.status,
                     "stop_reason": msg.stop_reason,
                     "terminal_reason": msg.terminal_reason,
                     "cost_usd": self.run.cost_usd,

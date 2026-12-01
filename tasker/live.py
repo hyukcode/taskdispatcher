@@ -103,6 +103,7 @@ class LiveTui:
         self._ready = threading.Event()
         self._started_at = time.monotonic()
         self._status = "Working"
+        self._task_status: dict[str, tuple[str, float, float | None]] = {}
         self._pending_approvals: dict[str, str] = {}
         self._interactive = False
         self._output_hook = None
@@ -169,6 +170,11 @@ class LiveTui:
     def _status_text(self) -> str:
         elapsed = int(time.monotonic() - self._started_at)
         status = self._status
+        if self._task_status:
+            active = [(tag, state) for tag, state in self._task_status.items() if state[2] is None]
+            tag, (label, started, ended) = active[-1] if active else list(self._task_status.items())[-1]
+            status = f"{tag} · {label}"
+            elapsed = int((ended if ended is not None else time.monotonic()) - started)
         if self._hold.is_set():
             status = "等待审批 · /allow 批准 · /deny 拒绝"
             if "review_request" in self._pending_approvals.values():
@@ -221,6 +227,10 @@ class LiveTui:
         tag = self._event_tag(run, event, source_tag)
         kind = event.kind
 
+        with self._print_lock:
+            if run is not None:
+                self._update_task_status(tag, event)
+
         if self.display_level == "debug":
             visible = True
         elif self.display_level == "verbose":
@@ -253,11 +263,25 @@ class LiveTui:
                 self.composer.approvals.remove(request_id)
                 if not self._pending_approvals:
                     self._hold.clear()
-            if kind in ("thinking", "tool_use", "text", "result"):
-                labels = {"thinking": "Thinking", "tool_use": "Running tool", "text": "Working", "result": "Completed"}
-                self._status = f"{tag} · {labels[kind]}"
             renderer = self._renderers.get(kind, self._emit_generic_locked)
             renderer(tag, event)
+
+    def _update_task_status(self, tag: str, event: Event) -> None:
+        now = time.monotonic()
+        label, started, ended = self._task_status.get(tag, ("Working", now, None))
+        if event.kind == "result":
+            label = "Failed" if self._result_failed(event) else "Completed"
+            ended = now
+        elif ended is None:
+            label = {"thinking": "Thinking", "tool_use": "Running tool",
+                     "error": "Error", "text": "Working"}.get(event.kind, label)
+        self._task_status[tag] = (label, started, ended)
+
+    @staticmethod
+    def _result_failed(event: Event) -> bool:
+        return bool(event.data.get("is_error")) or event.data.get("status") in {
+            "failed", "interrupted", "cancelled",
+        }
 
     @staticmethod
     def _event_tag(run: TaskRun | None, event: Event, source_tag: str = "") -> str:
@@ -277,7 +301,9 @@ class LiveTui:
         self._write_locked(console.paint(f"[{tag}] ✗ {event.text}", "red"))
 
     def _emit_result_locked(self, tag: str, event: Event) -> None:
-        self._write_locked(console.paint(f"[{tag}] ✓ 完成", "green"))
+        failed = self._result_failed(event)
+        label, color = ("✗ 失败", "red") if failed else ("✓ 完成", "green")
+        self._write_locked(console.paint(f"[{tag}] {label}", color))
         self._write_locked(render_markdown(event.text, color=console._use_color()))
 
     def _emit_interaction_locked(self, tag: str, event: Event) -> None:
