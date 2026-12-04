@@ -6,6 +6,8 @@
 
 实现故意使用字符串、集合和简单评分，不依赖正则表达式。这样目录既能处理
 中文提示，也能保持和项目其它 ID/路径校验逻辑一致。
+
+注册表模式 延迟工具发现 权限隔离 缓存失效机制
 """
 
 from __future__ import annotations
@@ -104,6 +106,7 @@ class ToolDescriptor:
 
 @dataclass(frozen=True)
 class ToolDecision:
+    """保存权限校验结果"""
     allowed: bool
     reason: str
     descriptor: ToolDescriptor | None = None

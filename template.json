@@ -1,0 +1,17 @@
+{
+    "template_name": "代码分析",
+    "source_file": "",
+    "system_prompt_extension": "只分析代码，不修改文件",
+    "suggested_tasks": [
+      {
+        "id": "t1",
+        "title": "读取项目源码",
+        "description": "读取当前仓库的核心模块及目录结构",
+        "acceptance": "输出核心模块及其职责",
+        "tool": "Read",
+        "executor": "claude",
+        "workspace_access": "read_only",
+        "workdir_scope": "repository"
+      }
+    ]
+  }

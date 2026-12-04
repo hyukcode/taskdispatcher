@@ -298,3 +298,14 @@ tasker/
 当前配置支持本地函数工具。远端 MCP 服务器注册、自动连接及任意命令工具不在本次实现范围。后端原生工具仍由后端执行，不能从此入口重复执行。模型是否选择调用工具取决于任务提示；协议测试验证工具发现、调用、错误回传和日志，不依赖在线模型。
 
 验证：`python -m pytest tests/tools/test_registered_tools.py -q`。
+
+检查配置：`tasker --config ~/.tasker/config.json verify-config`
+
+查看任务计划(不使用模版)：
+`tasker --config ~/.tasker/config.json plan "分析当前项目的代码结构" --json`
+
+查看任务计划（使用模版）：
+`tasker --config ~/.tasker/config.json plan "分析当前项目的代码结构" --json`
+
+实际执行：
+`tasker --config ~/.tasker/config.json repl --template ./template.json`

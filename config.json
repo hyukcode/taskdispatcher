@@ -1,9 +1,9 @@
 {
   "llm": {
     "provider": "openai",
-    "base_url": "https://api.deepseek.com/v1/chat/completions",
-    "api_key_env": "ANTHROPIC_API_KEY",
-    "model": "deepseek-chat",
+    "base_url": "https://api.deepseek.com",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "model": "deepseek-flash",
     "temperature": 0.0,
     "max_tokens": 8000,
     "timeout": 120
