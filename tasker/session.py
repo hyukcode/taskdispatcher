@@ -186,6 +186,8 @@ class SessionStore:
             except (json.JSONDecodeError, OSError) as exc:
                 logger.debug("跳过损坏的会话文件 %s: %s", f, exc, exc_info=True)
                 continue
+            if not isinstance(data, dict) or not isinstance(data.get("goal", ""), str):
+                continue
             if not include_deleted and (data.get("status") == "deleted" or data.get("deleted_at")):
                 continue
             out.append(
@@ -198,6 +200,28 @@ class SessionStore:
                 }
             )
         return out
+
+    def memories(self, project: str, current: str, limit: int = 32) -> list[tuple[str, str]]:
+        """Only completed sessions explicitly enrolled in this repository."""
+        results = []
+        seen = set()
+        for row in sorted(self.list(), key=lambda r: str(r["updated_at"]), reverse=True):
+            sid = row["session_id"]
+            if not isinstance(sid, str) or sid == current or row["status"] != "goal_achieved":
+                continue
+            old = self.load(sid)
+            if not old or old.deleted_at or old.status != "goal_achieved":
+                continue
+            if old.refs.get("memory_project") != project:
+                continue
+            summary = old.state.get("conversation_summary")
+            if not isinstance(summary, str) or not summary.strip() or summary in seen:
+                continue
+            seen.add(summary)
+            results.append((sid, f"{old.goal[:240]}\n{summary[:4000]}"))
+            if len(results) >= limit:
+                break
+        return results
 
     def soft_delete(self, session_id: str) -> Session | None:
         """逻辑删除会话，保留 plan、events 和 workspace 以便审计或恢复。"""

@@ -32,6 +32,7 @@ class LLMConfig:
     temperature: float = 0.0
     max_tokens: int = 8000
     timeout: float = 120.0
+    prompt_caching: bool = False
 
 
 @dataclass
@@ -115,6 +116,11 @@ class RuntimeConfig:
     max_context_chars: int = 16000
     max_dependency_chars: int = 8000
     max_state_chars: int = 2000
+    rag_files: list[str] = field(default_factory=list)
+    project_memory: bool = False
+    llm_summary: bool = False
+    max_context_tokens: int = 0
+    max_tool_result_chars: int = 4000
 
 
 @dataclass
@@ -289,10 +295,18 @@ class Config:
             ("runtime.event_queue_maxsize", self.runtime.event_queue_maxsize),
             ("runtime.max_context_chars", self.runtime.max_context_chars),
             ("runtime.max_dependency_chars", self.runtime.max_dependency_chars),
+            ("runtime.max_tool_result_chars", self.runtime.max_tool_result_chars),
             ("runtime.max_state_chars", self.runtime.max_state_chars),
         ):
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} 必须是大于 0 的整数")
+        files = self.runtime.rag_files
+        if not isinstance(files, list) or len(files) > 16 or any(
+            not isinstance(f, str) or not f or Path(f).is_absolute() or ".." in Path(f).parts for f in files
+        ):
+            raise ValueError("runtime.rag_files 最多允许 16 个仓库内相对文件路径")
+        if type(self.runtime.max_context_tokens) is not int or self.runtime.max_context_tokens < 0:
+            raise ValueError("runtime.max_context_tokens 必须为非负整数")
         if self.goal_loop.max_iterations <= 0:
             raise ValueError("goal_loop.max_iterations 必须大于 0")
         if self.goal_loop.evaluator not in {"claude", "codex"}:
@@ -471,6 +485,8 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
     llm = cfg.llm
     d = section("llm")
     if d is not None:
+        if "prompt_caching" in d:
+            llm.prompt_caching = as_bool(d["prompt_caching"], "llm.prompt_caching")
         llm.provider = d.get("provider", llm.provider)
         llm.base_url = d.get("base_url", llm.base_url)
         llm.api_key_env = d.get("api_key_env", llm.api_key_env)
@@ -524,6 +540,13 @@ def _merge_cfg(cfg: Config, data: dict[str, Any]) -> Config:
 
     d = section("runtime")
     if d is not None:
+        cfg.runtime.rag_files = d.get("rag_files", cfg.runtime.rag_files)
+        if "project_memory" in d:
+            cfg.runtime.project_memory = as_bool(d["project_memory"], "runtime.project_memory")
+        if "llm_summary" in d:
+            cfg.runtime.llm_summary = as_bool(d["llm_summary"], "runtime.llm_summary")
+        cfg.runtime.max_context_tokens = d.get("max_context_tokens", cfg.runtime.max_context_tokens)
+        cfg.runtime.max_tool_result_chars = d.get("max_tool_result_chars", cfg.runtime.max_tool_result_chars)
         if "summarize_outputs" in d:
             cfg.runtime.summarize_outputs = as_bool(d["summarize_outputs"], "runtime.summarize_outputs")
         cfg.runtime.input_queue_maxsize = int(d.get("input_queue_maxsize", cfg.runtime.input_queue_maxsize))
@@ -703,6 +726,7 @@ def save_example_config(path: str | Path) -> None:
             "base_url": "",
             "api_key_env": "ANTHROPIC_API_KEY",
             "model": "claude-sonnet-5",
+            "prompt_caching": False,
             "temperature": 0.0,
             "max_tokens": 8000,
             "timeout": 120,
@@ -728,6 +752,11 @@ def save_example_config(path: str | Path) -> None:
         "runtime": {
             "input_queue_maxsize": 64,
             "event_queue_maxsize": 2048,
+            "rag_files": [],
+            "project_memory": False,
+            "llm_summary": False,
+            "max_context_tokens": 0,
+            "max_tool_result_chars": 4000,
             "summarize_outputs": True,
             "max_context_chars": 16000,
             "max_dependency_chars": 8000,

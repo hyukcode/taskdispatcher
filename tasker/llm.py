@@ -1,7 +1,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
@@ -72,15 +74,45 @@ def chat(
         "max_tokens": cfg.max_tokens if max_tokens is None else max_tokens,
         "messages": messages,
     }
+    # Only the stable leading system instructions are eligible for explicit reuse.
+    if messages and messages[0].get("role") == "system":
+        prefix = messages[0]["content"]
+        if cfg.provider == "anthropic":
+            body["messages"] = messages[1:]
+            body["system"] = prefix
+            if cfg.prompt_caching and isinstance(prefix, str) and prefix:
+                body["system"] = [
+                    {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}
+                ]
+        elif cfg.prompt_caching and isinstance(prefix, str) and prefix:
+            body["prompt_cache_key"] = hashlib.sha256(prefix.encode()).hexdigest()
     data = _post(cfg, body)
+    if not isinstance(data, dict):
+        raise LLMError("LLM 返回内容必须是 JSON 对象")
+    if cfg.prompt_caching:
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        details = usage.get("prompt_tokens_details")
+        details = details if isinstance(details, dict) else {}
+        logging.getLogger(__name__).info(
+            "prompt cache provider=%s read_tokens=%s write_tokens=%s",
+            cfg.provider, usage.get("cache_read_input_tokens", details.get("cached_tokens")),
+            usage.get("cache_creation_input_tokens"),
+        )
     if cfg.provider == "anthropic":
-        text = "".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text")
+        blocks = data.get("content")
+        if not isinstance(blocks, list):
+            raise LLMError("LLM 返回的 content 必须为数组")
+        text = "".join(
+            c["text"] for c in blocks
+            if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)
+        )
     else:
         try:
             text = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(f"LLM 返回结构异常: {json.dumps(data)[:500]}") from e
-    if not text:
+    if not isinstance(text, str) or not text:
         raise LLMError(f"LLM 返回空内容: {json.dumps(data)[:500]}")
     return text
 

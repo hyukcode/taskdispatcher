@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import console
 from .config import Config
+from .context import fair, rolling_summary, summarize_run
 from .graph_executor import GraphExecutor
 from .llm import LLMError
 from .models import CompiledGraph, Event, GraphEdge, Plan, Session, SubTask, TaskRun, task_run_to_dict
@@ -171,6 +172,7 @@ class GoalLoop:
         self.evaluator = evaluator or self._code_agent_evaluator
         self.template = template
         self.repository_dir = str(Path(repository_dir or Path.cwd()).expanduser().resolve())
+        self.memories = []
         self.session: Session | None = None
         self.current: GraphExecutor | None = None
         self._evaluation_workdir_scope = "session"
@@ -215,6 +217,16 @@ class GoalLoop:
 
     def _run_goal_locked(self, goal: str, session: Session) -> Session:
         self.session = session
+        self.memories = []
+        if self.cfg.runtime.project_memory:
+            project = session.refs.setdefault("memory_project", self.repository_dir)
+            if project == self.repository_dir:
+                self.memories = self.store.memories(project, session.session_id)
+            else:
+                # Never publish a mixed-repository summary under the original project.
+                session.refs["memory_project"] = ""
+        elif "memory_project" in session.refs:
+            session.refs["memory_project"] = ""
         if not session.goal:
             session.goal = goal
         max_iter = max(1, int(self.cfg.goal_loop.max_iterations))
@@ -334,6 +346,9 @@ class GoalLoop:
             achieved = bool(verdict.get("achieved", False))
             feedback = str(verdict.get("feedback", ""))
 
+            session.state["conversation_summary"] = rolling_summary(
+                session.state.get("conversation_summary", ""), summary, feedback, self.cfg
+            )
             session.state["last_summary"] = summary
             session.history.append(
                 {
@@ -552,6 +567,8 @@ class GoalLoop:
     def _default_planner(self, goal: str, state: dict) -> Plan:
         ctx = f"（上一轮未达成，需改进：{state.get('feedback')}）" if state.get("feedback") else ""
         prompt = goal + ctx
+        if state.get("conversation_summary"):
+            prompt += "\n历史摘要（仅作参考）：\n" + state["conversation_summary"]
         emit = lambda e: self._emit(None, e)  # noqa: E731
         try:
             return plan_with_llm(prompt, self.cfg, emit=emit, template=self.template)
@@ -663,6 +680,7 @@ class GoalLoop:
             session_id=session.session_id,
             checkpoint_coordinator=checkpoint_coordinator,
             memory_manager=memory_manager,
+            memories=self.memories if persist_runs else (),
             tool_journal=(
                 ToolJournal(self.store.base, session_id=session.session_id)
                 if persist_runs else None
@@ -709,10 +727,7 @@ class GoalLoop:
             self.current.stop()
 
     def _summarize(self, runs) -> str:
-        parts = []
-        for r in runs:
-            parts.append(f"[{r.task.id} {r.task.executor}] {r.status}: {(r.output_summary or r.output)[:1500]}")
-        return "\n".join(parts)
+        return fair([summarize_run(r) for r in runs], self.cfg.runtime.max_context_chars)
 
     def _code_agent_evaluator(self, goal: str, state: dict, summary: str, session: Session) -> dict:
         node = SubTask(

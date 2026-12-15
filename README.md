@@ -193,7 +193,7 @@ tasker/
 | `approval` | `mode` | `auto` | `auto` / `log` / `ask_console` |
 | `approval` | `default_allow` | `true` | auto 模式的默认决定 |
 | `retry` | `max_retries` | `1` | 同一 executor 对临时/超时/协议失败的最大重试次数 |
-| `retry` | `initial_delay` / `max_delay` | `1` / `30` | 指数退避的首个和最大等待秒数 |
+| `retry` | `initial_delay` / `max_delay` | `1` / `30` | Full Jitter 每次在 0 到本轮上限之间均匀随机等待。上限从 `initial_delay` 秒开始，逐轮翻倍，最高为 `max_delay` 秒 |
 | `dispatch` | `failover_enabled` | `true` | Claude/Codex 任务失败时是否切换另一 agent 重试 |
 | `dispatch` | `max_failover_attempts` | `1` | 每个任务最多允许的备用 agent 尝试次数；`0` 表示关闭故障转移 |
 | `review` | `enabled` | `false` | 是否启用独立 reviewer + 证据验证阶段 |
@@ -212,13 +212,32 @@ tasker/
 `runtime.max_dependency_chars`（默认 8000 字符）时，使用已有 `llm` 配置生成
 最多 1500 字符的交接摘要，保留结论、路径、测试证据和未完成事项。
 摘要随任务快照保存；下游任务、每轮执行摘要和恢复后的任务会复用它，完整输出和事件日志仍保留。
-这是会话内的摘要复用，不提供跨会话语义检索。
+跨会话摘要检索由下方的 `runtime.project_memory` 单独控制。
 
 每个任务快照最多尝试一次摘要；没有有效 API key、请求失败或返回空内容时，
 继续使用原文及现有截断逻辑。摘要请求最多等待 30 秒，输入超过 32000 字符时
 只取头尾各 16000 字符，因此摘要可能遗漏中间信息，关键结论仍应核对文件和日志。
 摘要会产生额外的 LLM 请求费用，可设置 `runtime.summarize_outputs=false` 关闭新摘要生成。
 旧会话没有摘要字段时仍可正常读取，沿用原有输出。
+
+## 上下文管理
+
+任务 Prompt 默认最多 16,000 字符，优先保留目标、任务约束、验收标准和重试反馈。直接依赖共享最多 8,000 字符，启用 MemoryManager 时还受工作记忆上限约束（默认 6,000 字符），短结果未用完的空间分给其他依赖。累计状态共享 2,000 字符。预算不足时按段保留首尾，极小预算仍可能丢失要求。
+
+每轮从用户补充、助手文本、任务结果和失败诊断中提取摘要，写入会话的 `conversation_summary`，供下一轮规划和执行使用。重试会带上上次尝试的摘要。以下配置可合并到已有配置段。
+
+| 配置 | 默认值 | 行为 |
+|---|---|---|
+| `runtime.max_context_tokens` | `0` | 正整数启用额外预算。按 UTF-8 字节数保守估算子任务 Prompt，不含 SDK 协议和后续对话 |
+| `runtime.llm_summary` | `false` | 开启后额外调用规划模型合并历史摘要、本轮记录与反馈。调用失败回退到本地提取 |
+| `runtime.max_tool_result_chars` | `4000` | 超长工具事件提取错误行及首尾，普通任务已关联的超长结果由 ToolRuntime 按 artifacts 配置保存原文，路径见事件 `data.artifact`。同一次尝试的重复结果引用首次事件序号 |
+| `runtime.project_memory` | `false` | 开启后从同一仓库路径下也开启记忆的成功会话中选取最近 32 份不同摘要。排除当前及已删除会话，独立审查和评估不直接召回历史记忆 |
+| `runtime.rag_files` | `[]` | 例如 `["README.md", "tasker/config.py"]`。最多 16 个仓库内相对路径，每个文件读取前 128 KiB，仅向仓库任务注入文件片段 |
+| `llm.prompt_caching` | `false` | 对含固定系统提示词的规划、模板推断和滚动摘要请求启用系统提示词缓存参数。Anthropic 使用 `cache_control`，OpenAI 使用 `prompt_cache_key`。INFO 日志记录服务端返回的缓存用量 |
+
+本地 BM25 按任务标题、描述和目标检索，历史摘要和指定文件各最多返回 3 个相关片段，标明来源和字符偏移。只配置允许提供给执行模型的资料。逻辑删除保留磁盘原文，工具输出可能包含敏感信息。
+
+工具事件过滤发生在 SDK 或 App Server 发出事件之后，无法控制其内部上下文。缓存是否命中取决于服务端。可运行 `python3 -m pytest -q` 离线验证。
 
 ## 执行器行为说明
 

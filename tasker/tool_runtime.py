@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import secrets
 import time
 
@@ -464,19 +465,8 @@ class ToolRuntime:
         retry_no: int,
     ) -> float:
 
-        return min(
-            self.max_delay,
-
-            self.initial_delay
-            * (
-                2
-                ** max(
-                    0,
-                    retry_no - 1,
-                )
-            ),
-        )
-
+        upper = min(self.max_delay, self.initial_delay * 2 ** max(0, retry_no - 1))
+        return random.uniform(0.0, upper)
 
     @staticmethod
     def _stringify(

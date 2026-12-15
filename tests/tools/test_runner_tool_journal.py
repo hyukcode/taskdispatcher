@@ -142,3 +142,18 @@ def test_goal_loop_wires_journal_only_for_persisted_execution(tmp_path, monkeypa
     if persist_runs:
         assert seen[0].journal.session_id == "s1"
         assert seen[0].artifact_store is not None
+
+
+def test_filtered_display_reuses_original_artifact(wired_runner):
+    runner, journal, artifacts = wired_runner
+    start_tool(runner)
+    output = "x" * 5000 + "\nERROR: missing file\n" + "z" * 5000
+    finish_tool(runner, output)
+    record, = journal.list_all()
+    event, = [e for e in runner._event_queue.queue if e.kind == "tool_result"]
+    artifact, = artifacts.list_for_task("t1")
+    assert event.data["artifact_ids"] == [artifact.id] == list(record.result.artifact_ids)
+    assert event.data["artifact"] == artifact.relative_path
+    assert artifacts.read_text(artifact) == output
+    assert "missing file" in event.text
+    assert len(event.text) <= runner.cfg.runtime.max_tool_result_chars

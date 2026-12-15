@@ -17,6 +17,7 @@ from typing import Callable, Optional
 from .attachments import UserInput
 from .approvals import ApprovalBroker
 from .config import Config
+from .context import ToolResults
 from .models import Event, TaskLoop, TaskRun
 from .policy_hooks import HookChain, HookContext, HookOutcome
 from .tool_catalog import ToolCatalog, ToolDecision
@@ -90,6 +91,7 @@ class RunnerBase(ABC):
         self._thread: threading.Thread | None = None
         self._closed = False
         runtime = getattr(cfg, "runtime", None)
+        self.tool_results = ToolResults(getattr(runtime, "max_tool_result_chars", 4000))
         input_queue_maxsize = max(1, int(getattr(runtime, "input_queue_maxsize", 64)))
         event_queue_maxsize = max(1, int(getattr(runtime, "event_queue_maxsize", 2048)))
         self._input_queue: queue.Queue = queue.Queue(maxsize=input_queue_maxsize)
@@ -432,6 +434,8 @@ class RunnerBase(ABC):
                 if event.data is None:
                     event.data = {}
                 event.data.setdefault("sequence", self._event_sequence)
+                if event.kind == "tool_result" and not self._event_queue.full():
+                    self.tool_results.filter(event)
                 try:
                     self._event_queue.put_nowait(event)
                 except queue.Full:
@@ -489,10 +493,14 @@ class RunnerBase(ABC):
             self.tool_runtime.record_backend_started(prepared)
             self._observed_tool_ids.add(call_id)
         else:
-            self.complete_tool_call(
+            result = self.complete_tool_call(
                 call_id, output=event.text,
                 is_error=bool(data.get("is_error")), metadata=data,
             )
+
+            if result and result.artifact_ids:
+                event.data["artifact_ids"] = list(result.artifact_ids)
+                event.data["artifact"] = result.metadata.get("artifact_path")
 
     def _mark_unfinished_tools(self) -> None:
         if self.tool_runtime is None:

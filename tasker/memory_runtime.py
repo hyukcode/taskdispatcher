@@ -6,6 +6,7 @@ import time
 
 from dataclasses import replace
 
+from .context import fair
 from .artifact_store import (
     ArtifactStore,
 )
@@ -586,7 +587,11 @@ class MemoryManager:
     # Working Memory
     # =========================
 
-    def build_working_memory(
+    def build_working_memory(self, *, node: SubTask, dependency_runs: list[TaskRun], session_state: dict) -> str:
+        sections = self.working_sections(node=node, dependency_runs=dependency_runs, session_state=session_state)
+        return self.render_working_memory(sections, self.context_max_chars)
+
+    def working_sections(
         self,
         *,
         node: SubTask,
@@ -595,7 +600,7 @@ class MemoryManager:
             list[TaskRun],
 
         session_state: dict,
-    ) -> str:
+    ) -> tuple[list[str], list[str]]:
 
         sections: list[str] = []
 
@@ -657,6 +662,8 @@ class MemoryManager:
                 f"{run.task.title}\n"
                 f"{preview}"
             )
+
+        dependencies, sections = sections, []
 
         # ---------------------
         # 2. Runtime feedback
@@ -763,9 +770,13 @@ class MemoryManager:
                     f"{record.content}"
                 )
 
-        return self._render_budgeted(
-            sections
-        )
+        return dependencies, sections
+
+    def render_working_memory(self, sections, budget: int) -> str:
+        dependencies, records = sections
+        limit = min(self.context_max_chars, budget)
+        direct = fair(dependencies, limit)
+        return self._render_budgeted(([direct] if direct else []) + records, limit)
 
     # =========================
     # Context Budget
@@ -774,14 +785,12 @@ class MemoryManager:
     def _render_budgeted(
         self,
         sections: list[str],
+        remaining: int,
     ) -> str:
 
         if not sections:
             return ""
 
-        remaining = (
-            self.context_max_chars
-        )
 
         rendered: list[str] = []
 
